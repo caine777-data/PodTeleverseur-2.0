@@ -120,6 +120,10 @@ TRIS_MES_VIDEOS = ("Plus récentes", "Plus anciennes", "A → Z", "Z → A")
 # lecture complète au lieu de renvoyer des requêtes vouées à l'échec.
 FILTRE_REFUSE = "refusé"
 
+# Attente avant de réenregistrer « Mes vidéos » sur le poste après une
+# modification : un lot de 50 vidéos ne provoque ainsi qu'une écriture.
+DELAI_ENREGISTREMENT_MS = 1500
+
 # Texte de la fenêtre de mise à jour OBLIGATOIRE. Volontairement neutre : il
 # ne donne jamais la raison du blocage (voir `_bloquer_demarrage`).
 MESSAGE_BLOCAGE = ("Une nouvelle version de Pod Téléverseur est nécessaire "
@@ -1807,6 +1811,9 @@ class App(_AppBase):
         self._myvids_generation = 0
         self._myvids_en_cours = False
         self._myvids_date_cache = None   # date de la liste affichée si elle vient du disque
+        self._myvids_date_lecture = None  # date de la dernière lecture réussie du serveur
+        self._myvids_contenu_enregistre = ""   # dernier contenu écrit dans le cache
+        self._myvids_minuterie_cache = None
 
         self._myvids_update_header()     # affiche le bandeau propriétaire
         self._myvids_render_detail()     # message d'invite dans le panneau droit
@@ -2087,9 +2094,8 @@ class App(_AppBase):
             text_color=T_SUCCES)
         self._log(f"Mes vidéos : {len(videos)} vidéo(s) pour "
                   f"{self.config_data.get('agent_username', '?')}.")
-        contenu = cache_mes_videos.serialiser(self.config_data.get("url", ""), owner_url,
-                                              videos, channels, themes)
-        self._run(self._myvids_sauver_cache, contenu)
+        self._myvids_date_lecture = datetime.now()
+        self._myvids_enregistrer_si_change()
 
     def _myvids_suivre_selection(self, videos):
         """Reporte la sélection sur les objets de la liste relue.
@@ -2109,6 +2115,34 @@ class App(_AppBase):
             self.myvids_selected = nouvelle
         if self.myvids_multi != avant:
             self._myvids_render_detail()
+
+    def _myvids_planifier_enregistrement(self):
+        """Réenregistre la liste peu après une modification (statut, chaîne,
+        type, lot…). Toutes ces modifications finissent par refiltrer la
+        liste : s'accrocher là les couvre toutes, y compris les futures.
+        Le délai regroupe les rafales (un lot, une saisie de filtre)."""
+        if self._myvids_minuterie_cache is not None:
+            self.after_cancel(self._myvids_minuterie_cache)
+        self._myvids_minuterie_cache = self.after(DELAI_ENREGISTREMENT_MS,
+                                                  self._myvids_enregistrer_si_change)
+
+    def _myvids_enregistrer_si_change(self):
+        """Écrit le cache si son contenu a changé (fil de l'interface).
+
+        Seulement une fois la liste lue sur le serveur : la liste venue du
+        disque n'a rien de nouveau à y écrire. La date reste celle de la
+        dernière lecture, modifications locales en plus : « Liste du … »
+        ne doit pas faire croire à une lecture plus récente."""
+        self._myvids_minuterie_cache = None
+        if not (self.myvids_loaded and self._myvids_date_lecture):
+            return
+        contenu = cache_mes_videos.serialiser(
+            self.config_data.get("url", ""), self.myvids_owner_url, self.myvids_videos,
+            self.myvids_channels, self.myvids_themes, self._myvids_date_lecture)
+        if contenu == self._myvids_contenu_enregistre:
+            return                       # un simple changement de filtre ou de tri
+        self._myvids_contenu_enregistre = contenu
+        self._run(self._myvids_sauver_cache, contenu)
 
     def _myvids_sauver_cache(self, contenu):
         """(Thread) Enregistre la liste sur le poste. Un échec ne gêne rien
@@ -2357,6 +2391,7 @@ class App(_AppBase):
 
         self.myvids_filtered = self._myvids_trier(vids)
         self._render_myvids_list()
+        self._myvids_planifier_enregistrement()
 
     def _render_myvids_list(self):
         """Affiche TOUTE la liste filtrée dans le tableau (plus de plafond :

@@ -134,6 +134,10 @@ class TestOnglet:
         app.myvids_selected, app.myvids_loaded = None, False
         app._myvids_en_cours, app._myvids_lot_actif = False, False
         app._myvids_date_cache = None
+        if app._myvids_minuterie_cache is not None:   # aucune écriture après le test
+            app.after_cancel(app._myvids_minuterie_cache)
+            app._myvids_minuterie_cache = None
+        app._myvids_date_lecture, app._myvids_contenu_enregistre = None, ""
         app._myvids_vider_tableau()
 
     def _charger(self, app, lances):
@@ -230,3 +234,57 @@ class TestOnglet:
         self._charger(app, lances)
         assert app.myvids_videos == []
         assert "Chargement" in app.myvids_status.cget("text")
+
+    # --- Réenregistrement après une modification dans l'appli -----------
+
+    def _charge(self, app, lances):
+        owner, gen, instantane = self._charger(app, lances)
+        app._myvids_appliquer_chargement(
+            gen, owner, [{"slug": "a", "is_draft": True, "owner": PROPRIO}],
+            [], [], instantane)
+        fn, args = lances[-1]
+        fn(*args)                                    # écriture de la lecture
+        return cache.lire(SERVEUR, PROPRIO)["date"]
+
+    def test_modification_reenregistree_date_de_lecture_gardee(self, fen):
+        app, lances = fen
+        self._charge(app, lances)
+        # Lecture faite une heure plus tôt : la date ne doit pas devenir « maintenant ».
+        date_lecture = datetime.now().replace(microsecond=0) - timedelta(hours=1)
+        app._myvids_date_lecture = date_lecture
+        app.myvids_videos[0]["is_draft"] = False     # ex. passée en public
+        app._myvids_enregistrer_si_change()
+        fn, args = lances[-1]
+        assert fn == app._myvids_sauver_cache
+        fn(*args)
+        lu = cache.lire(SERVEUR, PROPRIO)
+        assert lu["videos"][0]["is_draft"] is False
+        assert lu["date"] == date_lecture, "« Liste du … » ferait croire à une lecture récente"
+
+    def test_simple_filtre_aucune_ecriture(self, fen):
+        app, lances = fen
+        self._charge(app, lances)
+        avant = len(lances)
+        app._myvids_enregistrer_si_change()
+        assert len(lances) == avant
+
+    def test_liste_du_disque_jamais_reecrite(self, fen):
+        app, lances = fen
+        self._charger(app, lances)                   # pas encore relue
+        avant = len(lances)
+        app.myvids_videos[0]["title"] = "modifié"
+        app._myvids_enregistrer_si_change()
+        assert len(lances) == avant
+
+    def test_rafale_une_seule_ecriture_planifiee(self, fen, monkeypatch):
+        app, lances = fen
+        self._charger(app, lances)                   # une liste à filtrer
+        app.after_cancel(app._myvids_minuterie_cache)   # minuterie de cet affichage
+        app._myvids_minuterie_cache = None
+        planifiees, annulees = [], []
+        monkeypatch.setattr(app, "after", lambda ms, fn: planifiees.append(fn) or len(planifiees))
+        monkeypatch.setattr(app, "after_cancel", annulees.append)
+        for _ in range(3):
+            app._myvids_apply_filter()
+        assert len(planifiees) == 3 and annulees == [1, 2]
+        app._myvids_minuterie_cache = None

@@ -272,10 +272,12 @@ inexistant. Chaque chargement relisait donc tout le fonds, 12 vidéos par page.
   filtres et position. Ce qui a été modifié pendant la lecture est reporté sur
   la liste relue ; un lot en cours retarde le remplacement. Ignoré s'il vient
   d'un autre compte ou serveur, s'il est abîmé ou âgé de plus de 30 jours.
+  Réenregistré aussi 1,5 s après chaque modification faite dans l'appli
+  (statut, type, chaînes, lot…), en gardant la date de la dernière lecture.
 - Préchargement : la liste se lit dès la connexion (ou après un dépôt), sans
   attendre l'ouverture de l'onglet. Chaque chargement porte un numéro, seul
   le plus récent est appliqué.
 - Aide, rubrique 8, mise à jour.
 
-Tests : `tests/test_cache_mes_videos.py` (30 tests, 13 mutations),
+Tests : `tests/test_cache_mes_videos.py` (34 tests, 18 mutations),
 `tests/test_pagination.py` (+5), `tests/test_apparence.py` (+5).
