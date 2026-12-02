@@ -4,9 +4,12 @@ Le serveur de l'université impose 12 éléments par page et ignore `limit`.
 Les plafonds fixes (calculés pour 100 par page) coupaient l'annuaire des
 co-propriétaires vers 960 comptes et la lecture complète du fonds vers
 3 600 vidéos ; types, disciplines et sites n'étaient lus que sur une page.
-Correctif repris de PodAdmin 1.13.2.
+Correctif repris de PodAdmin 1.13.2. Lecture de 4 pages à la fois une fois
+le total connu (3.6.1, reprise de PodAdmin 1.13.6).
 """
 import json
+import threading
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -32,15 +35,35 @@ class ServeurPagine:
         def json(self):
             return self._donnees
 
-    def __init__(self, total, annonce=None):
+    def __init__(self, total, annonce=None, en_panne=(), delai=0.0):
         self.total = total
         self.annonce = total if annonce is None else annonce
+        self.en_panne = set(en_panne)     # pages qui échouent une fois
+        self.delai = delai
         self.appels = 0
+        self.en_cours = 0
+        self.simultanees_max = 0
         self.headers = {}
+        self._verrou = threading.Lock()
 
     def get(self, url, params=None, **kw):
-        self.appels += 1
-        page = int(parse_qs(urlsplit(url).query).get("page", ["1"])[0])
+        # Le numéro de page arrive dans l'URL `next` (lecture séquentielle)
+        # ou dans `params` (lecture parallèle), comme sur le vrai serveur.
+        page = int((params or {}).get("page")
+                   or parse_qs(urlsplit(url).query).get("page", ["1"])[0])
+        with self._verrou:
+            self.appels += 1
+            self.en_cours += 1
+            self.simultanees_max = max(self.simultanees_max, self.en_cours)
+        try:
+            time.sleep(self.delai)
+            with self._verrou:
+                if page in self.en_panne:
+                    self.en_panne.discard(page)
+                    return self._Reponse(None)
+        finally:
+            with self._verrou:
+                self.en_cours -= 1
         debut = (page - 1) * PAR_PAGE
         fin = min(debut + PAR_PAGE, self.total)
         chemin = urlsplit(url).path
@@ -49,9 +72,9 @@ class ServeurPagine:
                               "results": [{"id": i} for i in range(debut, fin)]})
 
 
-def _api(total, annonce=None):
+def _api(total, annonce=None, **kw):
     api = PodAPI("https://pod.exemple.fr", "jeton-de-test")
-    api.session = ServeurPagine(total, annonce)
+    api.session = ServeurPagine(total, annonce, **kw)
     return api
 
 
@@ -100,3 +123,35 @@ class TestPagesNecessaires:
         api = _api(10**6, annonce=10**6)
         api._paginate("/videos/", max_pages=10)
         assert api.session.appels == 50
+
+
+class TestPagesEnParallele:
+    """3.6.1 : pages 2 à N lues 4 à la fois (PodAdmin 1.13.6)."""
+
+    def test_pages_lues_en_meme_temps(self):
+        api = _api(12 * 20, delai=0.02)
+        assert [x["id"] for x in api.get_all_videos()] == list(range(240))
+        assert 1 < api.session.simultanees_max <= pod_api.OUVRIERS_PAGES
+
+    def test_ordre_et_nombre_d_appels_inchanges(self):
+        api = _api(100)
+        assert [x["id"] for x in api.get_all_videos()] == list(range(100))
+        assert api.session.appels == 9          # ceil(100 / 12), aucune page relue
+
+    def test_page_en_echec_repli_sequentiel_sans_doublon(self):
+        """Une page illisible abandonne le lot entier : la lecture reprend
+        par `next` à la page 2, sans trou ni doublon."""
+        api = _api(60, en_panne={3})
+        assert [x["id"] for x in api.get_all_videos()] == list(range(60))
+
+    def test_element_ajoute_pendant_la_lecture(self):
+        """Total annoncé dépassé : le `next` de la dernière page est suivi."""
+        api = _api(30, annonce=24)
+        assert [x["id"] for x in api.get_all_videos()] == list(range(30))
+
+    def test_pagination_par_decalage_reste_sequentielle(self):
+        """Sans `?page=` dans `next`, le numéro de page n'a pas de sens."""
+        api = PodAPI("https://pod.exemple.fr", "jeton-de-test")
+        page1 = {"count": 24, "next": "https://pod.exemple.fr/rest/videos/?offset=12",
+                 "results": [{}] * 12}
+        assert api._pages_en_parallele(BASE, {}, page1, 300, None, 12) is None

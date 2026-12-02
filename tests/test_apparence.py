@@ -8,6 +8,8 @@ import re
 
 import pytest
 
+from pod_api import PodAPIError
+
 
 class TestPalettePartagee:
     """La palette vient de `theme.py`, commun aux trois outils Pod.
@@ -284,13 +286,20 @@ class TestFiltreServeurFacultatif:
     BASE = "https://exemple.invalid/rest"
 
     class _API:
-        def __init__(self, accepte=None):
-            self.accepte, self.appels = accepte, []
+        """Accepte les formes de `accepte` (une ou un ensemble), refuse les
+        autres par un HTTP 400, comme le vrai serveur."""
+        def __init__(self, accepte=None, panne=None):
+            if isinstance(accepte, dict):
+                accepte = [accepte]
+            self.accepte, self.appels, self.panne = list(accepte or []), [], panne
 
         def get_all_videos(self, progress_cb=None, extra_params=None):
             self.appels.append(extra_params)
-            if extra_params and extra_params != self.accepte:
-                raise Exception("HTTP 400 : owner : Sélectionnez un choix valide.")
+            if self.panne and extra_params:
+                raise self.panne
+            if extra_params and extra_params not in self.accepte:
+                raise PodAPIError("HTTP 400 : owner : Sélectionnez un choix "
+                                  "valide.", status=400)
             b = TestFiltreServeurFacultatif.BASE
             return [{"slug": "a", "owner": f"{b}/users/42/"},
                     {"slug": "b", "owner": f"{b}/users/7/"}]
@@ -299,6 +308,10 @@ class TestFiltreServeurFacultatif:
         app.api = api
         url = f"{self.BASE}/users/42/"
         app._myvids_current_owner = lambda: (url, "marie")
+        app._myvids_formes = {}
+        # Les lectures tournent dans des fils secondaires, qui passent par
+        # `_ui` pour écrire au journal ; sans boucle Tk ici, on l'ignore.
+        app._ui = lambda fn, *a, **kw: None
         return url
 
     def test_un_refus_du_serveur_ne_bloque_pas_le_chargement(self, app):
@@ -316,7 +329,7 @@ class TestFiltreServeurFacultatif:
         api = self._API(accepte={"owner": "42"})
         url = self._preparer(app, api)
         app._myvids_lire_videos(url, lambda n: None)
-        assert api.appels[0] == {"owner": "42"}
+        assert {"owner": "42"} in api.appels
         assert api.appels[-1] is None, "pas de lecture complète après le refus"
 
     def test_le_repli_reste_filtre_cote_client(self, app):
@@ -330,6 +343,64 @@ class TestFiltreServeurFacultatif:
         gardees = [v for v in brut
                    if module_app.App._video_belongs_to(app, v, ids)]
         assert [v["slug"] for v in gardees] == ["a"]
+
+
+class TestChargementRapide:
+    """3.6.1 : les lectures indépendantes partent ensemble, et la forme de
+    filtre trouvée n'est plus recherchée à chaque rafraîchissement."""
+
+    BASE = TestFiltreServeurFacultatif.BASE
+    _API = TestFiltreServeurFacultatif._API
+    _preparer = TestFiltreServeurFacultatif._preparer
+
+    def test_forme_acceptee_essayee_en_premier_ensuite(self, app):
+        # « owner = id numérique » (essayé d'abord) est refusé, l'URL acceptée.
+        api = self._API(accepte=[{"owner": f"{self.BASE}/users/42/"},
+                                 {"additional_owners": "42"}])
+        url = self._preparer(app, api)
+        app._myvids_lire_videos(url, lambda n: None)
+        api.appels.clear()
+        app._myvids_lire_videos(url, lambda n: None)
+        assert sorted(map(str, api.appels)) == sorted(map(str, [
+            {"owner": url}, {"additional_owners": "42"}])), (
+            "les formes déjà refusées ont été retentées")
+
+    def test_refus_total_memorise_lecture_complete_directe(self, app):
+        api = self._API(accepte=None)
+        url = self._preparer(app, api)
+        app._myvids_lire_videos(url, lambda n: None)
+        api.appels.clear()
+        app._myvids_lire_videos(url, lambda n: None)
+        assert api.appels == [None]
+
+    def test_coupure_reseau_non_memorisee(self, app):
+        """Une panne n'est pas un refus : le filtre sera retenté."""
+        import requests
+        api = self._API(accepte={"owner": "42"},
+                        panne=requests.ConnectionError("coupure"))
+        url = self._preparer(app, api)
+        app._myvids_lire_videos(url, lambda n: None)
+        assert app._myvids_formes == {}
+
+    def test_possedees_et_copossedees_lues_en_meme_temps(self, app):
+        import threading
+        rdv = threading.Barrier(2, timeout=5)
+
+        class API(self._API):
+            def get_all_videos(s, progress_cb=None, extra_params=None):
+                if extra_params:
+                    rdv.wait()   # bloquerait si les deux lectures se suivaient
+                return super().get_all_videos(progress_cb, extra_params)
+
+        api = API(accepte=[{"owner": "42"}, {"additional_owners": "42"}])
+        url = self._preparer(app, api)
+        app._myvids_lire_videos(url, lambda n: None)
+        assert not rdv.broken
+
+    def test_chaines_en_echec_n_empechent_rien(self, app):
+        def panne():
+            raise PodAPIError("HTTP 500", status=500)
+        assert app._lire_facultatif(panne, "Chaînes") == []
 
 
 class TestDisciplineAuTeleversement:
