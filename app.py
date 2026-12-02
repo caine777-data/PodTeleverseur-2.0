@@ -40,6 +40,7 @@ from tkinter import filedialog, messagebox, ttk
 import config as cfg
 import maj                     # vérification de mise à jour (dépôt public)
 import cache_mes_videos        # dernière liste « Mes vidéos », affichée au lancement
+import groupes_coproprietaires as groupes_copro   # groupes de co-propriétaires enregistrés
 # Apparence et messages PARTAGÉS avec PodAdmin et le Téléverseur v2.
 #
 # L'import est global (`*`) à dessein : les constantes de palette sont
@@ -2707,6 +2708,12 @@ class App(_AppBase):
                       hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
                       command=self._myvids_lot_disciplines).pack(anchor="w", padx=6, pady=(6, 0))
 
+        ctk.CTkLabel(d, text="Partage", font=ctk.CTkFont(size=12, weight="bold")).pack(
+            anchor="w", padx=6, pady=(10, 2))
+        ctk.CTkButton(d, text="👥  Ajouter des co-propriétaires…", anchor="w", fg_color=C_NEUTRE,
+                      hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
+                      command=self._myvids_lot_coproprietaires).pack(anchor="w", padx=6)
+
         self.myvids_msg = ctk.CTkLabel(d, text="", text_color=T_SECONDAIRE,
                                        font=ctk.CTkFont(size=11), wraplength=420,
                                        justify="left", anchor="w")
@@ -2816,6 +2823,43 @@ class App(_AppBase):
             title=f"Chaînes et thèmes pour {len(vids)} vidéo(s)",
             consigne="Cochez les chaînes et, si besoin, les thèmes à appliquer aux "
                      "vidéos sélectionnées. Cocher un thème coche sa chaîne.")
+
+    def _myvids_lot_coproprietaires(self):
+        """Ajoute des co-propriétaires (souvent un groupe enregistré) à toute
+        la sélection. AJOUT SEULEMENT, décision du 02/12/2026 : retirer en lot
+        risquerait d'ôter à un collègue l'accès à des vidéos qu'il co-gère,
+        sans qu'on s'en aperçoive. Le retrait reste possible vidéo par vidéo."""
+        vids = self._myvids_lot()
+
+        def appliquer(urls, libelles):
+            if not urls:
+                return
+            noms = ", ".join(libelles)
+            if not messagebox.askyesno(
+                    "Co-propriétaires en lot",
+                    f"Ajouter {len(urls)} co-propriétaire(s) à {len(vids)} vidéo(s) ?\n\n"
+                    f"{noms[:400]}\n\nLes co-propriétaires actuels de chaque vidéo sont "
+                    "conservés."):
+                return
+
+            def action(v):
+                actuels = v.get("additional_owners") or []
+                # Le propriétaire peut arriver en URL ou en objet selon le sérialiseur.
+                proprio = (self._rel_urls(v.get("owner")) or [""])[0]
+                finaux = groupes_copro.ajouter_coproprietaires(actuels, urls, proprio)
+                # Rien à ajouter (tous déjà présents) : pas de requête inutile.
+                if len(finaux) != len(self._rel_urls(actuels)):
+                    self.api.set_additional_owners(v, finaux)
+                v["_maj_lot"] = {"additional_owners": finaux}
+
+            self._myvids_lancer_lot(vids, action,
+                                    lambda v: v.update(v.pop("_maj_lot", {})),
+                                    f"co-propriétaires (+{len(urls)})")
+
+        OwnerPicker(self, on_done=appliquer,
+                    title=f"Co-propriétaires à ajouter à {len(vids)} vidéo(s)",
+                    intro="Cochez les collègues (ou un groupe) à AJOUTER aux vidéos\n"
+                          "sélectionnées. Leurs co-propriétaires actuels sont conservés.")
 
     def _myvids_lancer_lot(self, vids, action, apres, libelle):
         if self._myvids_lot_actif:
@@ -5453,7 +5497,7 @@ class OwnerPicker(ctk.CTkToplevel):
         self.single = single
         self.on_single = on_single
         self.title(title)
-        self.geometry("500x560")
+        self.geometry("520x640")
         _focus_toplevel(self, master)
         self.selected: dict[str, str] = dict(preselected or {})   # url → libellé
 
@@ -5470,10 +5514,22 @@ class OwnerPicker(ctk.CTkToplevel):
         self.filter = ctk.CTkEntry(bar, placeholder_text="🔍 nom / identifiant…")
         self.filter.pack(side="left", fill="x", expand=True, padx=(0, 6))
         self.filter.bind("<KeyRelease>", lambda e: self._render())
-        ctk.CTkButton(bar, text="🔄", width=40, command=self._reload, fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE).pack(side="left")
+        # 🔄 relit VRAIMENT l'annuaire : un collègue qui vient de se connecter
+        # pour la première fois à Pod doit apparaître sans relancer l'appli.
+        ctk.CTkButton(bar, text="🔄", width=40, command=lambda: self._reload(forcer=True),
+                      fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
+                      text_color=T_SUR_NEUTRE).pack(side="left")
         # Pré-remplissage éventuel du filtre (suggestion de détection).
         if prefilter:
             self.filter.insert(0, prefilter)
+
+        # Groupes enregistrés : seulement en choix multiple (co-propriétaires).
+        # Le cadre porteur reste en place ; seule la rangée est reconstruite
+        # à chaque création ou suppression de groupe.
+        self.groupes_cadre = ctk.CTkFrame(self, fg_color="transparent")
+        if not self.single:
+            self.groupes_cadre.pack(fill="x", padx=14, pady=(8, 0))
+            self._render_groupes()
 
         self.count_lbl = ctk.CTkLabel(self, text="", text_color=T_SECONDAIRE, font=ctk.CTkFont(size=11))
         self.count_lbl.pack(anchor="w", padx=14, pady=(4, 0))
@@ -5499,8 +5555,106 @@ class OwnerPicker(ctk.CTkToplevel):
                           command=self._validate).pack(side="right")
             ctk.CTkButton(btns, text="Annuler", fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
                           command=self.destroy, text_color=T_SUR_NEUTRE).pack(side="right", padx=8)
+            ctk.CTkButton(btns, text="💾  Enregistrer comme groupe…", fg_color=C_NEUTRE,
+                          hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
+                          command=self._enregistrer_groupe).pack(side="left")
 
         self.after(80, self._init_list)
+
+    # — Groupes de co-propriétaires —
+
+    def _render_groupes(self):
+        """(Re)construit la rangée des groupes : un bouton par groupe, qui coche
+        tous ses membres, suivi d'un ✖ pour le supprimer."""
+        for w in self.groupes_cadre.winfo_children():
+            w.destroy()
+        groupes = groupes_copro.lister_groupes(self.master_app.config_data)
+        if not groupes:
+            ctk.CTkLabel(self.groupes_cadre, font=ctk.CTkFont(size=11), text_color=T_DISCRET,
+                         text="👥 Vous travaillez souvent avec les mêmes collègues ? Cochez-les, "
+                              "puis « Enregistrer comme groupe » : ils se cocheront ensuite en "
+                              "un clic.", wraplength=480, justify="left").pack(anchor="w")
+            return
+        ctk.CTkLabel(self.groupes_cadre, text="Mes groupes (un clic coche tous les membres) :",
+                     font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w")
+        rangee = RangeeFluide(self.groupes_cadre)
+        rangee.pack(fill="x", pady=(2, 0))
+        for nom, membres in groupes.items():
+            bloc = ctk.CTkFrame(rangee, fg_color="transparent")
+            ctk.CTkButton(bloc, text=f"👥 {nom} ({len(membres)})", height=26,
+                          fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
+                          font=ctk.CTkFont(size=12),
+                          command=lambda m=membres: self._cocher_groupe(m)).pack(side="left")
+            ctk.CTkButton(bloc, text="✖", width=24, height=26, fg_color="transparent",
+                          hover_color=C_NEUTRE_SURV, text_color=T_SECONDAIRE,
+                          command=lambda n=nom: self._supprimer_groupe(n)).pack(side="left")
+            rangee.ajouter(bloc)
+
+    def _cocher_groupe(self, membres: list[dict]):
+        """Ajoute les membres du groupe à la sélection, sans rien décocher :
+        on peut combiner deux groupes ou compléter à la main."""
+        for m in membres:
+            self.selected.setdefault(m["url"], m["label"])
+        self._render()
+        self._update_chosen()
+
+    def _enregistrer_groupe(self):
+        """Enregistre la sélection courante sous un nom choisi par l'utilisateur."""
+        if not self.selected:
+            messagebox.showinfo("Groupe", "Cochez d'abord les collègues à mettre dans le groupe.",
+                                parent=self)
+            return
+        nom = ctk.CTkInputDialog(title="Enregistrer comme groupe",
+                                 text=f"Nom du groupe ({len(self.selected)} collègue(s)) :"
+                                 ).get_input()
+        nom = groupes_copro.normaliser_nom(nom)
+        if not nom:
+            return                                       # Annuler, ou nom vide
+        existants = groupes_copro.lister_groupes(self.master_app.config_data)
+        if nom in existants and not messagebox.askyesno(
+                "Groupe existant", f"Le groupe « {nom} » existe déjà.\nLe remplacer par la "
+                                   "sélection actuelle ?", parent=self):
+            return
+        try:
+            groupes_copro.enregistrer_groupe(self.master_app.config_data, nom, self.selected)
+            cfg.save_config(self.master_app.config_data)
+        except (ValueError, OSError) as e:
+            messagebox.showerror("Groupe", str(e), parent=self)
+            return
+        self._render_groupes()
+
+    def _supprimer_groupe(self, nom: str):
+        """Supprime un groupe après confirmation. Les vidéos ne changent pas :
+        seul le raccourci disparaît."""
+        if not messagebox.askyesno("Supprimer le groupe",
+                                   f"Supprimer le groupe « {nom} » ?\n\nLes co-propriétaires "
+                                   "déjà donnés à vos vidéos ne changent pas.", parent=self):
+            return
+        groupes_copro.supprimer_groupe(self.master_app.config_data, nom)
+        try:
+            cfg.save_config(self.master_app.config_data)
+        except OSError as e:
+            messagebox.showerror("Groupe", str(e), parent=self)
+        self._render_groupes()
+
+    def _aide_collegue_absent(self):
+        """Explique pourquoi un collègue manque et propose le message à lui envoyer."""
+        site = self.master_app.config_data.get("url") or "https://videos.utoulouse.fr"
+        ctk.CTkLabel(self.listbox, text_color=T_SECONDAIRE, font=ctk.CTkFont(size=12),
+                     wraplength=430, justify="left",
+                     text="Un collègue n'apparaît qu'après s'être connecté une première fois à "
+                          f"{site}.\nDemandez-lui de s'y connecter avec son identifiant "
+                          "universitaire, puis cliquez sur 🔄.").pack(anchor="w", pady=(4, 6))
+
+        def copier():
+            self.clipboard_clear()
+            self.clipboard_append(groupes_copro.MESSAGE_COLLEGUE.format(site=site))
+            bouton.configure(text="✅  Message copié : collez-le dans votre courriel")
+
+        bouton = ctk.CTkButton(self.listbox, text="📋  Copier le message pour mon collègue",
+                               fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
+                               text_color=T_SUR_NEUTRE, command=copier)
+        bouton.pack(anchor="w")
 
     def _init_list(self):
         """Affiche la liste si les comptes sont déjà chargés, sinon déclenche un chargement."""
@@ -5511,12 +5665,16 @@ class OwnerPicker(ctk.CTkToplevel):
             self.count_lbl.configure(text="⏳  Chargement des utilisateurs…")
             self._reload()
 
-    def _reload(self):
-        """(Thread) Charge la liste des comptes si nécessaire, puis rafraîchit l'affichage."""
+    def _reload(self, forcer: bool = False):
+        """(Thread) Charge la liste des comptes si nécessaire (ou toujours si
+        `forcer`, bouton 🔄), puis rafraîchit l'affichage."""
+        if forcer:
+            self.count_lbl.configure(text="⏳  Relecture de l'annuaire…", text_color=T_SECONDAIRE)
+
         def work():
             """(Thread) Charge les données nécessaires puis rafraîchit l'affichage."""
             try:
-                if not self.master_app.all_users:
+                if forcer or not self.master_app.all_users:
                     users = self.master_app.api.get_all_users()
                     users.sort(key=lambda u: (u.get("username") or "").lower())
                     self.master_app.all_users = users
@@ -5563,7 +5721,9 @@ class OwnerPicker(ctk.CTkToplevel):
             ctk.CTkLabel(self.listbox, text=f"… affinez le filtre ({len(matches) - CAP} de plus)",
                          text_color=T_SECONDAIRE).pack(pady=4)
         elif not matches:
-            ctk.CTkLabel(self.listbox, text="Aucun résultat.", text_color=T_SECONDAIRE).pack(pady=8)
+            ctk.CTkLabel(self.listbox, text="Aucun résultat.", text_color=T_SECONDAIRE).pack(pady=(8, 0))
+            if not self.single:
+                self._aide_collegue_absent()
 
     def _toggle(self, u: dict):
         """Coche/décoche un compte (ou valide directement en mode sélection unique)."""

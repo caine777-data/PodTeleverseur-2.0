@@ -281,3 +281,28 @@ inexistant. Chaque chargement relisait donc tout le fonds, 12 vidéos par page.
 
 Tests : `tests/test_cache_mes_videos.py` (34 tests, 18 mutations),
 `tests/test_pagination.py` (+5), `tests/test_apparence.py` (+5).
+
+## 3.8.0 : groupes de co-propriétaires
+
+Demande d'une enseignante (2026-12-02) : associer toujours la même équipe à
+ses capsules sans recocher chaque collègue, et comprendre pourquoi quatre
+collègues manquaient à la liste. Mesure : l'annuaire Pod ne compte que 256
+comptes, et Pod ne crée un compte qu'à la PREMIÈRE connexion de la personne
+sur le site ; aucun des quatre ne s'y était jamais connecté.
+
+- Fenêtre de choix des co-propriétaires (`OwnerPicker`) : « 💾 Enregistrer
+  comme groupe… » enregistre la sélection sous un nom, dans la configuration
+  du poste (clé `groupes_coproprietaires`) ; un bouton par groupe coche tous
+  ses membres en un clic, sans décocher les autres ; ✖ supprime le groupe
+  (les vidéos ne changent pas). Sert au téléversement comme à « Mes vidéos ».
+- Recherche sans résultat : explication (« il doit se connecter une fois à
+  … ») et bouton « 📋 Copier le message pour mon collègue ».
+- 🔄 relit vraiment l'annuaire (il réutilisait la liste déjà chargée : il
+  fallait relancer l'appli pour voir un collègue qui venait de se connecter).
+- « Mes vidéos », sélection multiple : « 👥 Ajouter des co-propriétaires… ».
+  AJOUT SEULEMENT (décision de Cédric) : les co-propriétaires actuels sont
+  gardés, jamais de doublon, jamais le propriétaire lui-même ; aucune requête
+  pour une vidéo qui a déjà tout le monde.
+- Logique pure dans `groupes_coproprietaires.py`.
+
+Tests : `tests/test_groupes_coproprietaires.py` (18 tests).
