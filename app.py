@@ -31,6 +31,7 @@ import os
 import sys
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import customtkinter as ctk
@@ -112,6 +113,11 @@ ENTETES_MES_VIDEOS = {
 # Tris, choisis d'un clic sur les en-têtes (Titre, Ajoutée le). « Plus
 # récentes » est l'ordre renvoyé par Pod.
 TRIS_MES_VIDEOS = ("Plus récentes", "Plus anciennes", "A → Z", "Z → A")
+
+# Marque, dans App._myvids_formes, un filtre serveur dont toutes les formes
+# ont été refusées (HTTP 400) : la session passe alors directement à la
+# lecture complète au lieu de renvoyer des requêtes vouées à l'échec.
+FILTRE_REFUSE = "refusé"
 
 # Texte de la fenêtre de mise à jour OBLIGATOIRE. Volontairement neutre : il
 # ne donne jamais la raison du blocage (voir `_bloquer_demarrage`).
@@ -1790,6 +1796,10 @@ class App(_AppBase):
         self.myvids_selected = None      # vidéo en cours d'édition
         self.myvids_owner_url = ""       # URL du propriétaire actuellement chargé
         self.myvids_loaded = False       # a-t-on déjà chargé pour ce propriétaire ?
+        # Forme de filtre serveur retenue pour la session, par usage ("owner",
+        # "co") : libellé accepté, ou FILTRE_REFUSE. Évite de refaire à chaque
+        # rafraîchissement les essais que le serveur a déjà refusés.
+        self._myvids_formes = {}
 
         self._myvids_update_header()     # affiche le bandeau propriétaire
         self._myvids_render_detail()     # message d'invite dans le panneau droit
@@ -1958,23 +1968,22 @@ class App(_AppBase):
             def prog(n):
                 self._ui(self.myvids_status.configure,
                          text=f"⏳  {n} vidéos lues…", text_color=T_SECONDAIRE)
-            # 1) Tentative de filtre serveur — PUREMENT FACULTATIVE.
-            raw = self._myvids_lire_videos(owner_url, prog)
-            # 2) Filtre client : on ne garde que les vidéos du propriétaire.
+            # Vidéos, chaînes et thèmes ne dépendent pas les uns des autres :
+            # lus en même temps, l'attente est celle de la plus longue lecture
+            # et non leur somme. Chaînes et thèmes restent facultatifs : sans
+            # eux, le sélecteur montre simplement moins de choix.
+            with ThreadPoolExecutor(3) as ex:
+                f_videos = ex.submit(self._myvids_lire_videos, owner_url, prog)
+                f_chaines = ex.submit(self._lire_facultatif,
+                                      self.api.get_channels, "Chaînes")
+                f_themes = ex.submit(self._lire_facultatif,
+                                     self.api.get_themes, "Thèmes")
+                raw = f_videos.result()
+                channels = f_chaines.result()
+                self.myvids_themes = f_themes.result()
+            # Filtre client : on ne garde que les vidéos du propriétaire.
             owner_ids = self._myvids_owner_ids()
             videos = [v for v in raw if self._video_belongs_to(v, owner_ids)]
-
-            try:
-                channels = self.api.get_channels()
-            except Exception:
-                channels = []
-            # Thèmes : même moment. Un échec n'empêche rien — le sélecteur
-            # montre alors les chaînes seules.
-            try:
-                self.myvids_themes = self.api.get_themes()
-            except Exception as e:
-                self.myvids_themes = []
-                self._ui(self._log, f"Thèmes non chargés : {e}")
 
             self.myvids_videos = videos
             self.myvids_channels = channels
@@ -2019,12 +2028,6 @@ class App(_AppBase):
         if nom:
             variantes.append(("owner__username", {"owner__username": nom}))
 
-        possedees = self._premier_filtre_accepte(variantes, prog)
-        if possedees is None:
-            self._ui(self._log, "Aucun filtre serveur accepté : lecture complète "
-                                "du fonds, puis filtrage dans l'application.")
-            return self.api.get_all_videos(progress_cb=prog)
-
         # ⚠️ Le filtre `owner` ne renvoie que les vidéos POSSÉDÉES : les vidéos
         # en CO-PROPRIÉTÉ n'y figurent jamais. On tente le filtre équivalent
         # sur `additional_owners` ; s'il est refusé, seule une lecture
@@ -2036,7 +2039,27 @@ class App(_AppBase):
         if owner_url:
             variantes_co.append(("additional_owners = URL complète",
                                  {"additional_owners": owner_url}))
-        copossedees = self._premier_filtre_accepte(variantes_co, prog)
+
+        # Les deux lectures filtrées partent ensemble ; chacune rapporte son
+        # avancement, et l'affichage montre leur somme.
+        avancement = {}
+
+        def voie(nom):
+            def rapporter(n):
+                avancement[nom] = n
+                prog(sum(avancement.values()))
+            return rapporter
+
+        with ThreadPoolExecutor(2) as ex:
+            f_pos = ex.submit(self._premier_filtre_accepte, variantes,
+                              voie("owner"), "owner")
+            f_co = ex.submit(self._premier_filtre_accepte, variantes_co,
+                             voie("co"), "co")
+            possedees, copossedees = f_pos.result(), f_co.result()
+        if possedees is None:
+            self._ui(self._log, "Aucun filtre serveur accepté : lecture complète "
+                                "du fonds, puis filtrage dans l'application.")
+            return self.api.get_all_videos(progress_cb=prog)
         if copossedees is None:
             self._ui(self._log, "Filtre de co-propriété refusé : lecture "
                                 "complète, pour ne perdre aucune vidéo partagée.")
@@ -2050,17 +2073,44 @@ class App(_AppBase):
                 fusion.append(v)
         return fusion
 
-    def _premier_filtre_accepte(self, variantes, prog):
-        """Première forme de filtre acceptée par le serveur, ou None."""
+    def _premier_filtre_accepte(self, variantes, prog, usage=""):
+        """Première forme de filtre acceptée par le serveur, ou None.
+
+        `usage` ("owner", "co") sert à mémoriser le résultat pour la session :
+        la forme acceptée est essayée en premier au chargement suivant, et un
+        usage dont toutes les formes ont été REFUSÉES (HTTP 400) n'est plus
+        retenté. Seul un refus explicite est mémorisé : une coupure réseau ne
+        doit pas priver la session du filtre."""
+        retenue = self._myvids_formes.get(usage) if usage else None
+        if retenue == FILTRE_REFUSE:
+            return None
+        variantes = sorted(variantes, key=lambda v: v[0] != retenue)
+        tous_refuses = bool(variantes)
         for libelle, params in variantes:
             try:
-                return self.api.get_all_videos(progress_cb=prog,
-                                               extra_params=params)
+                videos = self.api.get_all_videos(progress_cb=prog,
+                                                 extra_params=params)
             except Exception as e:
+                if getattr(e, "status", None) != 400:
+                    tous_refuses = False
                 self._ui(self._log,
                          f"Filtre serveur « {libelle} » refusé "
                          f"({e.__class__.__name__}) — on essaie autrement.")
+                continue
+            if usage:
+                self._myvids_formes[usage] = libelle
+            return videos
+        if usage and tous_refuses:
+            self._myvids_formes[usage] = FILTRE_REFUSE
         return None
+
+    def _lire_facultatif(self, lecture, nom):
+        """Lecture dont l'échec n'empêche rien : liste vide, notée au journal."""
+        try:
+            return lecture()
+        except Exception as e:
+            self._ui(self._log, f"{nom} non chargés : {e}")
+            return []
 
     def _myvids_refresh_channel_menu(self):
         """Remplit le filtre par chaîne avec les chaînes chargées."""

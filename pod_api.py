@@ -31,7 +31,8 @@ import os
 import re
 import time
 import requests
-from urllib.parse import urlsplit
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import parse_qs, urlsplit
 from typing import Callable, Optional
 
 try:
@@ -54,6 +55,11 @@ UPLOAD_TIMEOUT = (30, 600)
 # Garde-fou de la pagination (repris de PodAdmin 1.13.2) : au-delà, la
 # lecture s'arrête. 5 000 pages de 12 éléments = 60 000 éléments.
 PAGES_MAX_ABSOLU = 5000
+
+# Pages lues en même temps une fois le total connu (repris de PodAdmin
+# 1.13.6, où la liste des vidéos est passée de 19,9 s à 3,3 s). Quatre
+# suffisent : au-delà, le gain est faible et la charge du serveur monte.
+OUVRIERS_PAGES = 4
 
 
 class PodAPIError(Exception):
@@ -224,7 +230,66 @@ class PodAPI:
             pages += 1
             if progress_cb:
                 progress_cb(len(items))
+            if pages == 1 and url:
+                # Total connu : les pages restantes sont lues en parallèle.
+                lot = self._pages_en_parallele(self._abs(endpoint), p, data,
+                                               max_pages, progress_cb, len(items))
+                if lot is not None:
+                    nb_pages, resultats, url = lot
+                    items.extend(resultats)
+                    pages += nb_pages
         return items
+
+    def _pages_en_parallele(self, url, params, premiere_page, max_pages,
+                            progress_cb, deja):
+        """Lit les pages 2 à N en même temps (N d'après le total annoncé).
+
+        Renvoie (pages lues, éléments DANS L'ORDRE, URL `next` de la dernière
+        page) ou None si le parallèle ne s'applique pas ou a échoué : la
+        lecture séquentielle reprend alors à la page 2. Rien n'est ajouté tant
+        que TOUTES les pages ne sont pas arrivées : un échec ne laisse ni trou
+        ni doublon. Repris de PodAdmin 1.13.6."""
+        suivante = premiere_page.get("next") if isinstance(premiere_page, dict) else None
+        total = premiere_page.get("count") if isinstance(premiere_page, dict) else None
+        par_page = len((premiere_page or {}).get("results") or [])
+        # Seulement si le serveur numérote ses pages (?page=2) : une pagination
+        # par décalage (?offset=) ou par curseur se lit en suivant `next`.
+        if not suivante or not isinstance(total, int) or par_page <= 0:
+            return None
+        if "page" not in parse_qs(urlsplit(suivante).query):
+            return None
+        derniere = min(math.ceil(total / par_page), max_pages)
+        numeros = list(range(2, derniere + 1))
+        if not numeros:
+            return None
+
+        def lire(numero):
+            r = self.session.get(url, params={**params, "page": numero},
+                                 headers={"Accept": "application/json"},
+                                 timeout=30, verify=self.verify_ssl)
+            d = self._json(r)
+            if not isinstance(d, dict):
+                raise PodAPIError(f"Page {numero} illisible",
+                                  status=getattr(r, "status_code", 0))
+            return d.get("results", []), d.get("next")
+
+        resultats: list[dict] = []
+        suite = None
+        try:
+            with ThreadPoolExecutor(OUVRIERS_PAGES) as ex:
+                # `map` rend les pages DANS L'ORDRE, quel que soit l'ordre d'arrivée.
+                for res, suivante_page in ex.map(lire, numeros):
+                    resultats.extend(res)
+                    suite = suivante_page       # `next` de la dernière page lue
+                    if progress_cb:
+                        progress_cb(deja + len(resultats))
+        except Exception:
+            # Échec d'une page (coupure, 5xx…) : la lecture séquentielle par
+            # `next` reprend à la page 2 et remontera l'erreur si elle persiste.
+            return None
+        # `next` de la dernière page : non vide si des éléments sont arrivés
+        # pendant la lecture, ou si `max_pages` a coupé ; la boucle le suit.
+        return len(numeros), resultats, (self._abs(suite) if suite else None)
 
     @staticmethod
     def _pages_necessaires(premiere_page, max_pages: int) -> int:
