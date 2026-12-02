@@ -76,9 +76,9 @@ jobs:
     if: inputs.blocage != 'bloquer' && inputs.blocage != 'débloquer'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
@@ -127,7 +127,7 @@ jobs:
             "PodTeleverseur-Windows-Setup.exe"
 
       - name: Publier PodTeleverseur-Windows-Setup.exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: PodTeleverseur-Windows-Setup
           path: installer_output/PodTeleverseur-Windows-Setup.exe
@@ -141,9 +141,9 @@ jobs:
     if: inputs.blocage != 'bloquer' && inputs.blocage != 'débloquer'
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
@@ -222,7 +222,7 @@ jobs:
           mv dist/PodTeleverseur.dmg dist/PodTeleverseur-macOS.dmg
 
       - name: Publier PodTeleverseur-macOS.dmg
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: PodTeleverseur-macOS-DMG
           path: dist/PodTeleverseur-macOS.dmg
@@ -278,9 +278,9 @@ jobs:
     steps:
       # ORDRE IMPORTANT : le checkout d'abord, car il NETTOIE le dossier de
       # travail. Placé après, il supprimerait les artefacts téléchargés.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
 
       # Le numéro vient du CODE (__version__.py), jamais du formulaire : sinon
       # l'application pourrait s'annoncer dans une version et en afficher une
@@ -304,7 +304,7 @@ jobs:
       # L'écriture se fait avec RELEASES_TOKEN : le jeton automatique de
       # GitHub Actions n'a aucun droit en dehors de ce dépôt-ci.
       - name: Créer la release sur le dépôt public
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           repository: ${{ vars.RELEASES_REPO || format('{0}/podteleverseur-releases', github.repository_owner) }}
           token: ${{ secrets.RELEASES_TOKEN }}
