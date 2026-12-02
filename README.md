@@ -95,6 +95,7 @@ python -m PyInstaller --onefile --windowed --name PodTeleverseur ^
 | `pod_api.py`             | Client de l'API REST Esup-Pod (jeton Bearer)                |
 | `pod_chunked.py`         | Téléversement / remplacement **par morceaux** (session web) |
 | `tableau.py`             | Tableau natif stylé, filtres en pastilles (repris de PodAdmin) |
+| `cache_mes_videos.py`    | Dernière liste « Mes vidéos » gardée sur le poste (affichage immédiat) |
 | `config.py`              | Configuration + stockage sécurisé du jeton (keyring OS)     |
 | `verifier_mes_videos.py` | Sonde de diagnostic (filtre propriétaire côté serveur)      |
 | `assets/`                | Logo Université de Toulouse + icônes                        |

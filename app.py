@@ -39,6 +39,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import config as cfg
 import maj                     # vérification de mise à jour (dépôt public)
+import cache_mes_videos        # dernière liste « Mes vidéos », affichée au lancement
 # Apparence et messages PARTAGÉS avec PodAdmin et le Téléverseur v2.
 #
 # L'import est global (`*`) à dessein : les constantes de palette sont
@@ -1800,6 +1801,12 @@ class App(_AppBase):
         # "co") : libellé accepté, ou FILTRE_REFUSE. Évite de refaire à chaque
         # rafraîchissement les essais que le serveur a déjà refusés.
         self._myvids_formes = {}
+        # Chargements : chacun reçoit un numéro, et seul le plus récent est
+        # appliqué. Un préchargement lancé au démarrage puis un changement de
+        # compte ne peuvent ainsi pas s'écraser dans le désordre.
+        self._myvids_generation = 0
+        self._myvids_en_cours = False
+        self._myvids_date_cache = None   # date de la liste affichée si elle vient du disque
 
         self._myvids_update_header()     # affiche le bandeau propriétaire
         self._myvids_render_detail()     # message d'invite dans le panneau droit
@@ -1889,12 +1896,10 @@ class App(_AppBase):
             self._myvids_vider_tableau()
             self._myvids_render_detail()
             self.myvids_status.configure(text="(à rafraîchir)", text_color=T_SECONDAIRE)
-        # Rafraîchissement LIVE si l'onglet est à l'écran, sinon au prochain affichage.
-        try:
-            visible = self.tabs["myvids"].winfo_ismapped()
-        except Exception:
-            visible = False
-        if visible and self.api and new_owner:
+        # Chargement immédiat, onglet affiché ou non : la liste se prépare
+        # pendant que l'utilisateur est ailleurs, et elle est prête quand il
+        # ouvre « Mes vidéos » (préchargement, 3.7.0).
+        if self.api and new_owner:
             self._myvids_load()
 
     def _myvids_mark_stale(self):
@@ -1903,8 +1908,7 @@ class App(_AppBase):
         propriétaire » : le compte n'a pas changé, c'est son CONTENU qui a
         changé. Sans elle, les vidéos qu'on vient de déposer n'apparaissaient
         pas dans « Mes vidéos » avant un rafraîchissement manuel.
-          • rechargement immédiat si l'onglet est à l'écran ;
-          • sinon au prochain affichage (_myvids_on_shown voit loaded=False).
+        Le rechargement part tout de suite, onglet affiché ou non.
         """
         if not hasattr(self, "myvids_owner_url"):
             return                       # onglet pas encore construit
@@ -1920,12 +1924,8 @@ class App(_AppBase):
             self._myvids_render_detail()
             self.myvids_status.configure(text="(à rafraîchir — nouveau dépôt)",
                                          text_color=T_SECONDAIRE)
-        try:
-            visible = self.tabs["myvids"].winfo_ismapped()
-        except Exception:
-            visible = False
         owner_url, _ = self._myvids_current_owner()
-        if visible and self.api and owner_url:
+        if self.api and owner_url:
             self._myvids_load()
 
     def _myvids_on_shown(self):
@@ -1933,13 +1933,17 @@ class App(_AppBase):
         (première ouverture pour ce propriétaire), sinon ne fait rien."""
         self._myvids_update_header()
         owner_url, _ = self._myvids_current_owner()
-        if self.api and owner_url and not self.myvids_loaded:
+        if self.api and owner_url and not (self.myvids_loaded or self._myvids_en_cours):
             self._myvids_load()
 
     # ── Chargement (vidéos du propriétaire + chaînes) ──────────────────────
 
     def _myvids_load(self):
-        """Déclenche le (re)chargement des vidéos du propriétaire courant."""
+        """Déclenche le (re)chargement des vidéos du propriétaire courant.
+
+        Si l'écran est vide, la dernière liste enregistrée sur le poste
+        s'affiche d'abord ; le serveur est relu en arrière-plan et la remplace
+        ensuite, sélection, filtres et position dans le tableau conservés."""
         if not self.api:
             self.myvids_status.configure(text="Connectez-vous d'abord.", text_color=T_ALERTE)
             return
@@ -1948,10 +1952,53 @@ class App(_AppBase):
             self.myvids_status.configure(text="Choisissez d'abord un propriétaire.",
                                          text_color=T_ALERTE)
             return
-        self.myvids_status.configure(text="⏳  Chargement…", text_color=T_SECONDAIRE)
-        self._run(self._do_myvids_load, owner_url)
+        self._myvids_generation += 1
+        self._myvids_en_cours = True
+        if not self.myvids_videos:
+            self._myvids_date_cache = None   # l'écran vide ne montre plus l'ancienne liste
+            self._myvids_afficher_cache(owner_url)
+        # Copie des vidéos affichées : ce qui sera modifié pendant la lecture
+        # sera reporté sur la liste relue (voir reporter_modifs_locales).
+        instantane = {v["slug"]: dict(v) for v in self.myvids_videos if v.get("slug")}
+        self.myvids_status.configure(text=self._myvids_texte_attente(None),
+                                     text_color=T_SECONDAIRE)
+        self._run(self._do_myvids_load, owner_url, self._myvids_generation, instantane)
 
-    def _do_myvids_load(self, owner_url):
+    def _myvids_texte_attente(self, nb_lues) -> str:
+        """Message d'attente, qui dit d'où vient la liste affichée.
+
+        Pas de compteur sous une liste déjà affichée : quand le filtre de
+        co-propriété est ignoré par le serveur, il compte tout le fonds
+        (près de 2 000 vidéos) et contredit les 5 lignes du tableau."""
+        if self._myvids_date_cache:
+            quand = self._myvids_date_cache.strftime("%d/%m à %H:%M")
+            return f"📦  Liste du {quand}  ·  actualisation…"
+        lues = f" ({nb_lues} vidéos lues)" if nb_lues else ""
+        return f"⏳  Chargement…{lues}"
+
+    def _myvids_afficher_cache(self, owner_url) -> bool:
+        """Affiche la liste enregistrée pour ce compte, s'il y en a une."""
+        donnees = cache_mes_videos.lire(self.config_data.get("url", ""), owner_url)
+        if not donnees:
+            return False
+        self._myvids_date_cache = donnees["date"]
+        self._myvids_installer_donnees(owner_url, donnees["videos"],
+                                       donnees["chaines"], donnees["themes"])
+        self._myvids_apply_filter()
+        return True
+
+    def _myvids_installer_donnees(self, owner_url, videos, channels, themes):
+        """Remplace les données de l'onglet (fil de l'interface uniquement)."""
+        self.myvids_videos = videos
+        self.myvids_channels = channels
+        self.myvids_themes = themes
+        self.myvids_chan_by_url = {str(c.get("url", "")).rstrip("/"): c.get("title", "?")
+                                   for c in channels}
+        self.myvids_owner_url = owner_url
+        self._myvids_refresh_channel_menu()
+        self._myvids_refresh_type_menu()
+
+    def _do_myvids_load(self, owner_url, generation=None, instantane=None):
         """(Thread) Récupère les vidéos du propriétaire + les chaînes.
 
         Stratégie de filtrage par propriétaire, ROBUSTE quel que soit le
@@ -1963,11 +2010,16 @@ class App(_AppBase):
              ainsi, même si le serveur ignore le paramètre et renvoie tout, on
              n'affiche jamais que les vidéos du bon propriétaire (correction
              garantie ; cf. sonde verifier_mes_videos.py pour savoir si le
-             filtre serveur est honoré et éviter le scan complet)."""
+             filtre serveur est honoré et éviter le scan complet).
+
+        Le résultat est appliqué dans le fil de l'interface par
+        `_myvids_appliquer_chargement`, qui écarte un chargement dépassé."""
+        if generation is None:
+            generation = self._myvids_generation
         try:
             def prog(n):
-                self._ui(self.myvids_status.configure,
-                         text=f"⏳  {n} vidéos lues…", text_color=T_SECONDAIRE)
+                if generation == self._myvids_generation:
+                    self._ui(self._myvids_montrer_avancement, generation, n)
             # Vidéos, chaînes et thèmes ne dépendent pas les uns des autres :
             # lus en même temps, l'attente est celle de la plus longue lecture
             # et non leur somme. Chaînes et thèmes restent facultatifs : sans
@@ -1980,28 +2032,91 @@ class App(_AppBase):
                                      self.api.get_themes, "Thèmes")
                 raw = f_videos.result()
                 channels = f_chaines.result()
-                self.myvids_themes = f_themes.result()
+                themes = f_themes.result()
             # Filtre client : on ne garde que les vidéos du propriétaire.
             owner_ids = self._myvids_owner_ids()
             videos = [v for v in raw if self._video_belongs_to(v, owner_ids)]
-
-            self.myvids_videos = videos
-            self.myvids_channels = channels
-            self.myvids_chan_by_url = {str(c.get("url", "")).rstrip("/"): c.get("title", "?")
-                                       for c in channels}
-            self.myvids_owner_url = owner_url
-            self.myvids_loaded = True
-            self._ui(self._myvids_refresh_channel_menu)
-            self._ui(self._myvids_refresh_type_menu)
-            self._ui(self._myvids_apply_filter)
-            self._ui(self.myvids_status.configure,
-                     text=f"✅  {len(videos)} vidéo(s)  ·  chargé à "
-                          f"{datetime.now().strftime('%H:%M')}",
-                     text_color=T_SUCCES)
-            self._ui(self._log, f"Mes vidéos : {len(videos)} vidéo(s) pour "
-                                f"{self.config_data.get('agent_username','?')}.")
+            self._ui(self._myvids_appliquer_chargement, generation, owner_url,
+                     videos, channels, themes, instantane or {})
         except Exception as e:
-            self._signaler(self.myvids_status, e, "Chargement « Mes vidéos »")
+            self._ui(self._myvids_echec_chargement, generation, e)
+
+    def _myvids_montrer_avancement(self, generation, nb_lues):
+        if generation == self._myvids_generation:
+            self.myvids_status.configure(text=self._myvids_texte_attente(nb_lues),
+                                         text_color=T_SECONDAIRE)
+
+    def _myvids_echec_chargement(self, generation, erreur):
+        """Lecture impossible. Une liste venue du disque reste affichée : elle
+        vaut mieux qu'un écran vide, et son ancienneté est dite."""
+        if generation != self._myvids_generation:
+            return
+        self._myvids_en_cours = False
+        self._signaler(self.myvids_status, erreur, "Chargement « Mes vidéos »")
+        if self._myvids_date_cache and self.myvids_videos:
+            quand = self._myvids_date_cache.strftime("%d/%m à %H:%M")
+            # Par `_ui` lui aussi : `_signaler` affiche son message de cette
+            # façon, et un affichage direct serait écrasé juste après.
+            self._ui(self.myvids_status.configure,
+                     text=f"⚠️  Liste du {quand} : actualisation impossible. "
+                          "Réessayez avec « 🔄 Rafraîchir ».",
+                     text_color=T_ALERTE)
+
+    def _myvids_appliquer_chargement(self, generation, owner_url, videos,
+                                     channels, themes, instantane):
+        """Installe la liste relue (fil de l'interface)."""
+        if generation != self._myvids_generation:
+            return                     # un chargement plus récent l'a remplacé
+        if self._myvids_lot_actif:
+            # Un lot travaille sur les vidéos affichées : on attend sa fin,
+            # sinon ses dernières modifications iraient à des lignes remplacées.
+            self.after(500, lambda: self._myvids_appliquer_chargement(
+                generation, owner_url, videos, channels, themes, instantane))
+            return
+        cache_mes_videos.reporter_modifs_locales(instantane, self.myvids_videos, videos)
+        haut = self.myvids_tree.yview()[0]
+        self._myvids_installer_donnees(owner_url, videos, channels, themes)
+        self.myvids_loaded = True
+        self._myvids_en_cours = False
+        self._myvids_date_cache = None
+        self._myvids_suivre_selection(videos)
+        self._myvids_apply_filter()
+        self.myvids_tree.yview_moveto(haut)
+        self.myvids_status.configure(
+            text=f"✅  {len(videos)} vidéo(s)  ·  chargé à {datetime.now().strftime('%H:%M')}",
+            text_color=T_SUCCES)
+        self._log(f"Mes vidéos : {len(videos)} vidéo(s) pour "
+                  f"{self.config_data.get('agent_username', '?')}.")
+        contenu = cache_mes_videos.serialiser(self.config_data.get("url", ""), owner_url,
+                                              videos, channels, themes)
+        self._run(self._myvids_sauver_cache, contenu)
+
+    def _myvids_suivre_selection(self, videos):
+        """Reporte la sélection sur les objets de la liste relue.
+
+        Le panneau de détail n'est PAS reconstruit si la vidéo existe encore :
+        un titre en cours de saisie serait effacé. Seuls les objets qu'il
+        désigne changent."""
+        par_slug = {v.get("slug"): v for v in videos if v.get("slug")}
+        avant = list(self.myvids_multi)
+        self.myvids_multi = [s for s in self.myvids_multi if s in par_slug]
+        if self.myvids_selected is not None:
+            nouvelle = par_slug.get(self.myvids_selected.get("slug"))
+            if nouvelle is None:
+                self.myvids_selected = None          # supprimée entre-temps sur Pod
+                self._myvids_render_detail()
+                return
+            self.myvids_selected = nouvelle
+        if self.myvids_multi != avant:
+            self._myvids_render_detail()
+
+    def _myvids_sauver_cache(self, contenu):
+        """(Thread) Enregistre la liste sur le poste. Un échec ne gêne rien
+        d'autre que le prochain démarrage, qui attendra le serveur."""
+        try:
+            cache_mes_videos.ecrire(contenu)
+        except OSError as e:
+            self._ui(self._log, f"Liste « Mes vidéos » non enregistrée sur le poste : {e}")
 
     def _myvids_lire_videos(self, owner_url: str, prog):
         """Lit les vidéos, en tentant d'abord un filtre côté serveur.
@@ -3552,6 +3667,7 @@ class App(_AppBase):
         self._run(self._load_types)
         self._run(self._load_all_users)
         self._run(self._resolve_vehicle_owner)   # URL Pod de DEPOT (pour la vérif post-504)
+        self._myvids_notify_owner_changed()       # préchargement de « Mes vidéos »
         # Assistant de première utilisation : signaler la réussite (ferme l'étape 1).
         if self._post_connect_ok:
             cb = self._post_connect_ok
@@ -4593,9 +4709,13 @@ class App(_AppBase):
              "L'onglet « Mes vidéos » affiche UNIQUEMENT les vidéos du compte "
              "déposant sélectionné : celles dont il est propriétaire, et celles "
              "qu'un collègue partage avec lui (co-propriété). Vous ne voyez jamais "
-             "les vidéos des autres. Cliquez sur « 🔄 Rafraîchir » pour charger la "
-             "liste. Après un dépôt réussi, elle se met à jour d'elle-même : aussitôt "
-             "si l'onglet est ouvert, sinon à sa prochaine ouverture.\n\n"
+             "les vidéos des autres. La liste se charge dès la connexion, sans "
+             "attendre l'ouverture de l'onglet. Au lancement, la dernière liste "
+             "lue s'affiche tout de suite avec la mention « 📦 Liste du … · "
+             "actualisation… », puis elle est remplacée par la liste à jour, sans "
+             "perdre votre sélection. Vous pouvez travailler pendant "
+             "l'actualisation. Après un dépôt réussi, la liste se met à jour "
+             "d'elle-même. « 🔄 Rafraîchir » relit la liste à la demande.\n\n"
              "LE TABLEAU : une ligne par vidéo, avec son statut (🌐 public, "
              "🔒 restreint, 📝 brouillon), son titre, son rôle (👥 = vidéo partagée "
              "avec vous), sa date d'ajout et son encodage. Cliquez sur l'en-tête "

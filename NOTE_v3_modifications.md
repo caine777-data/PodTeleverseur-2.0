@@ -252,3 +252,30 @@ se connectent avec un compte LOCAL.
   ou local ».
 
 Tests : `tests/test_identifiant.py` (46 tests, 10 mutations).
+
+## 3.7.0 : « Mes vidéos » sans attente
+
+Plainte des utilisateurs (2026-12-02) : la liste mettait longtemps à s'afficher.
+Mesure réelle sur videos.utoulouse.fr : le filtre `owner` est honoré (5 vidéos
+pour le compte mesuré), mais `additional_owners` est IGNORÉ en silence : le
+serveur renvoie les 1 936 vidéos visibles, avec un id réel comme avec un id
+inexistant. Chaque chargement relisait donc tout le fonds, 12 vidéos par page.
+
+- Pages lues 4 à la fois une fois le total connu (`_pages_en_parallele`,
+  repris de PodAdmin 1.13.6), repli séquentiel si une page échoue.
+- Vidéos possédées, co-propriété, chaînes et thèmes lus en même temps ; forme
+  de filtre retenue pour la session (un refus HTTP 400 n'est pas retenté).
+  Mesure : 48 à 51 s avant, 11 à 13 s après.
+- Cache disque (`cache_mes_videos.py`, `~/.pod_televerseur_mes_videos.json`) :
+  la dernière liste du compte s'affiche dès le lancement (« 📦 Liste du … ·
+  actualisation… »), puis la liste relue la remplace en gardant sélection,
+  filtres et position. Ce qui a été modifié pendant la lecture est reporté sur
+  la liste relue ; un lot en cours retarde le remplacement. Ignoré s'il vient
+  d'un autre compte ou serveur, s'il est abîmé ou âgé de plus de 30 jours.
+- Préchargement : la liste se lit dès la connexion (ou après un dépôt), sans
+  attendre l'ouverture de l'onglet. Chaque chargement porte un numéro, seul
+  le plus récent est appliqué.
+- Aide, rubrique 8, mise à jour.
+
+Tests : `tests/test_cache_mes_videos.py` (30 tests, 13 mutations),
+`tests/test_pagination.py` (+5), `tests/test_apparence.py` (+5).

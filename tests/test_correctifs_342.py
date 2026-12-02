@@ -531,17 +531,23 @@ class TestMesVideosApresDepot:
         assert chargements == [1]
         assert "nouveau dépôt" in app.myvids_status.cget("text")
 
-    def test_onglet_cache_recharge_a_la_prochaine_ouverture(self, fen):
+    def test_onglet_cache_precharge_sans_attendre_l_ouverture(self, fen):
+        """3.7.0 : le rechargement part même onglet caché (préchargement), et
+        l'ouverture de l'onglet pendant ce chargement n'en relance pas un second."""
         app, chargements = fen
         app._show_tab("upload")
         app.update()
         chargements.clear()
         app._on_batch_done(2, 3)
-        assert chargements == []                  # rien tant qu'il est caché
-        assert app.myvids_loaded is False
-        app._show_tab("myvids")
-        app.update()
         assert chargements == [1]
+        assert app.myvids_loaded is False
+        app._myvids_en_cours = True               # posé par le vrai _myvids_load
+        try:
+            app._show_tab("myvids")
+            app.update()
+            assert chargements == [1]
+        finally:
+            app._myvids_en_cours = False
 
     def test_lot_entierement_echoue_sans_invalidation(self, fen):
         app, chargements = fen
