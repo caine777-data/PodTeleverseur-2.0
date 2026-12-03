@@ -5482,81 +5482,137 @@ class IdentifiantDialog(ctk.CTkToplevel):
 
 
 class OwnerPicker(ctk.CTkToplevel):
-    """Sélecteur multi-utilisateurs : même système que l'agent (liste + filtre + clic)."""
+    """Sélecteur de comptes Pod : un seul (propriétaire) ou plusieurs
+    (co-propriétaires, avec groupes enregistrés).
+
+    La liste est un tableau natif : cocher ne repeint que la ligne concernée.
+    Reconstruire un widget CustomTkinter par compte à chaque clic faisait
+    clignoter toute la fenêtre et prenait plusieurs secondes."""
+
+    PUCES_MAX = 10              # sélection résumée au-delà (« + 4 autres »)
+    DELAI_FILTRE_MS = 120       # on filtre quand la frappe marque une pause
 
     def __init__(self, master: App, on_done, title="Propriétaires additionnels",
                  preselected: dict | None = None, single: bool = False, on_single=None,
                  intro: str = "", prefilter: str = ""):
-        # Paramètres ajoutés :
-        #   • intro     : texte d'introduction personnalisé (sinon texte par défaut).
-        #   • prefilter : valeur pré-remplie dans le champ de filtre (ex. suggestion
-        #                 issue de la détection automatique du propriétaire du token).
+        # • intro     : sous-titre personnalisé (sinon texte par défaut).
+        # • prefilter : valeur pré-remplie dans la recherche (ex. suggestion
+        #               issue de la détection automatique du propriétaire).
         super().__init__(master)
         self.master_app = master
         self.on_done = on_done
         self.single = single
         self.on_single = on_single
         self.title(title)
-        self.geometry("520x640")
+        self.geometry("560x700")
+        self.minsize(460, 520)
+        self.configure(fg_color=S_FOND)
         _focus_toplevel(self, master)
         self.selected: dict[str, str] = dict(preselected or {})   # url → libellé
+        self._lignes: dict[str, dict] = {}       # url → widgets de la ligne
+        self._ordre: list[str] = []              # urls dans l'ordre de l'annuaire
+        self._source = None                      # liste d'annuaire déjà construite
+        self._aide: list = []                    # widgets « Aucun résultat »
+        self._puces: dict[str, ctk.CTkButton] = {}  # url → pastille de sélection
+        self._reste = None                       # « + n autre(s) », créé au besoin
+        self._filtre_prevu = None
 
-        # Texte d'introduction : personnalisé si fourni, sinon valeur par défaut
-        # adaptée au mode (sélection unique ou multiple).
+        # — En-tête : ce qu'on fait ici, en une phrase —
         if not intro:
-            intro = ("Cliquez sur un utilisateur pour le choisir." if single else
-                     "Cochez les comptes Pod à ajouter comme propriétaires\n"
-                     "additionnels. Filtrez la liste puis cliquez pour (dé)cocher.")
-        ctk.CTkLabel(self, text=intro, justify="left").pack(padx=14, pady=(14, 8), anchor="w")
+            intro = ("Cliquez sur un compte pour le choisir." if single else
+                     "Cochez les collègues qui pourront modifier ces vidéos.")
+        ctk.CTkLabel(self, text=title, font=ctk.CTkFont(size=T_SOUS, weight="bold")
+                     ).pack(anchor="w", padx=18, pady=(16, 0))
+        ctk.CTkLabel(self, text=intro, justify="left", text_color=T_SECONDAIRE,
+                     font=ctk.CTkFont(size=T_PETIT), wraplength=520
+                     ).pack(anchor="w", padx=18, pady=(2, 10))
 
+        # — Recherche —
         bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.pack(fill="x", padx=14)
-        self.filter = ctk.CTkEntry(bar, placeholder_text="🔍 nom / identifiant…")
+        bar.pack(fill="x", padx=18)
+        self.filter = ctk.CTkEntry(bar, height=34, font=ctk.CTkFont(size=T_CORPS),
+                                   placeholder_text="🔍  Rechercher un nom ou un identifiant")
         self.filter.pack(side="left", fill="x", expand=True, padx=(0, 6))
-        self.filter.bind("<KeyRelease>", lambda e: self._render())
+        self.filter.bind("<KeyRelease>", lambda e: self._filtrer_plus_tard())
         # 🔄 relit VRAIMENT l'annuaire : un collègue qui vient de se connecter
         # pour la première fois à Pod doit apparaître sans relancer l'appli.
-        ctk.CTkButton(bar, text="🔄", width=40, command=lambda: self._reload(forcer=True),
+        ctk.CTkButton(bar, text="🔄", width=34, height=34, command=lambda: self._reload(forcer=True),
                       fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
                       text_color=T_SUR_NEUTRE).pack(side="left")
-        # Pré-remplissage éventuel du filtre (suggestion de détection).
         if prefilter:
             self.filter.insert(0, prefilter)
 
-        # Groupes enregistrés : seulement en choix multiple (co-propriétaires).
-        # Le cadre porteur reste en place ; seule la rangée est reconstruite
+        # — Groupes enregistrés (choix multiple seulement) —
+        # Le cadre porteur reste en place ; seul son contenu est reconstruit
         # à chaque création ou suppression de groupe.
         self.groupes_cadre = ctk.CTkFrame(self, fg_color="transparent")
         if not self.single:
-            self.groupes_cadre.pack(fill="x", padx=14, pady=(8, 0))
+            self.groupes_cadre.pack(fill="x", padx=18, pady=(12, 0))
             self._render_groupes()
 
-        self.count_lbl = ctk.CTkLabel(self, text="", text_color=T_SECONDAIRE, font=ctk.CTkFont(size=11))
-        self.count_lbl.pack(anchor="w", padx=14, pady=(4, 0))
+        self.count_lbl = ctk.CTkLabel(self, text="", text_color=T_SECONDAIRE,
+                                      font=ctk.CTkFont(size=T_MINI))
+        self.count_lbl.pack(anchor="w", padx=18, pady=(10, 0))
 
-        self.listbox = ctk.CTkScrollableFrame(self, height=320)
-        self.listbox.pack(fill="both", expand=True, padx=14, pady=8)
-
-        self.chosen_lbl = ctk.CTkLabel(self, text="Sélection : aucun", text_color=T_SECONDAIRE,
-                                       wraplength=460, justify="left")
-        # Le récapitulatif de sélection n'a de sens qu'en mode multiple.
+        # TABLEAU NATIF (ttk.Treeview, style de « Mes vidéos ») et non un widget
+        # CustomTkinter par compte : 256 lignes CTk prenaient 4 s à construire
+        # et chaque filtrage autant. Tk affiche des milliers de lignes aussitôt,
+        # et l'annuaire grossit à chaque nouvel enseignant connecté.
+        # `listbox` reste le conteneur : l'aide « Aucun résultat » s'y affiche
+        # à la place du tableau.
+        self.listbox = ctk.CTkFrame(self, fg_color=S_CARTE)
+        self.listbox.pack(fill="both", expand=True, padx=18, pady=(2, 8))
+        self._cadre_arbre = ctk.CTkFrame(self.listbox, fg_color="transparent")
+        self._cadre_arbre.pack(fill="both", expand=True, padx=4, pady=4)
+        colonnes = ("nom", "ident") if self.single else ("case", "nom", "ident")
+        self.arbre = ttk.Treeview(self._cadre_arbre, columns=colonnes, show="headings",
+                                  style="Pod.Treeview", selectmode="none", cursor="hand2")
         if not self.single:
-            self.chosen_lbl.pack(padx=14, anchor="w")
+            self.arbre.heading("case", text="")
+            self.arbre.column("case", width=34, minwidth=34, anchor="center", stretch=False)
+        self.arbre.heading("nom", text="Nom", anchor="w")
+        self.arbre.column("nom", width=300, anchor="w", stretch=True)
+        self.arbre.heading("ident", text="Identifiant", anchor="e")
+        self.arbre.column("ident", width=140, anchor="e", stretch=False)
+        barre = ctk.CTkScrollbar(self._cadre_arbre, command=self.arbre.yview)
+        self.arbre.configure(yscrollcommand=barre.set)
+        barre.pack(side="right", fill="y")
+        self.arbre.pack(side="left", fill="both", expand=True)
+        self.arbre.bind("<Button-1>", self._clic_ligne)
+        # Clavier : flèches pour parcourir (natif), Espace ou Entrée pour cocher.
+        self.arbre.bind("<space>", self._touche_ligne)
+        self.arbre.bind("<Return>", self._touche_ligne)
+        enregistrer_tableau(self.arbre)
 
+        # — Sélection en pastilles retirables : on voit QUI on va ajouter —
+        self.chosen_cadre = ctk.CTkFrame(self, fg_color="transparent")
+        self.chosen_lbl = ctk.CTkLabel(self.chosen_cadre, text="", anchor="w",
+                                       font=ctk.CTkFont(size=T_MINI, weight="bold"))
+        self.chosen_lbl.pack(anchor="w")
+        self.puces = RangeeFluide(self.chosen_cadre)
+        self.puces.pack(fill="x", pady=(4, 0))
+        if not self.single:
+            self.chosen_cadre.pack(fill="x", padx=18)
+
+        # — Pied : secondaire à gauche, décision à droite —
         btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.pack(fill="x", padx=14, pady=10)
+        btns.pack(fill="x", padx=18, pady=(10, 16))
         if self.single:
-            # En sélection unique, un clic sur un compte valide directement :
-            # le bouton « Valider » est inutile, on ne garde qu'« Annuler ».
+            # En sélection unique, un clic sur un compte valide directement.
             ctk.CTkButton(btns, text="Annuler", fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
                           command=self.destroy, text_color=T_SUR_NEUTRE).pack(side="right")
         else:
-            ctk.CTkButton(btns, text="Valider", fg_color=C_SUCCES, hover_color=C_SUCCES_SURV,
-                          command=self._validate).pack(side="right")
-            ctk.CTkButton(btns, text="Annuler", fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
-                          command=self.destroy, text_color=T_SUR_NEUTRE).pack(side="right", padx=8)
-            ctk.CTkButton(btns, text="💾  Enregistrer comme groupe…", fg_color=C_NEUTRE,
+            self.valider_btn = ctk.CTkButton(btns, text="Valider", height=34, fg_color=C_SUCCES,
+                                             hover_color=C_SUCCES_SURV,
+                                             font=ctk.CTkFont(size=T_CORPS, weight="bold"),
+                                             command=self._validate)
+            self.valider_btn.pack(side="right")
+            ctk.CTkButton(btns, text="Annuler", height=34, fg_color=C_NEUTRE,
                           hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
+                          command=self.destroy).pack(side="right", padx=8)
+            ctk.CTkButton(btns, text="💾  Enregistrer comme groupe…", height=34, width=220,
+                          fg_color="transparent", border_width=1, border_color=C_NEUTRE,
+                          hover_color=S_SELECTION, text_color=T_CHAMP,
                           command=self._enregistrer_groupe).pack(side="left")
 
         self.after(80, self._init_list)
@@ -5564,38 +5620,44 @@ class OwnerPicker(ctk.CTkToplevel):
     # — Groupes de co-propriétaires —
 
     def _render_groupes(self):
-        """(Re)construit la rangée des groupes : un bouton par groupe, qui coche
-        tous ses membres, suivi d'un ✖ pour le supprimer."""
+        """(Re)construit la zone des groupes : une pastille par groupe, qui
+        coche tous ses membres, avec son ✖ pour la supprimer."""
         for w in self.groupes_cadre.winfo_children():
             w.destroy()
         groupes = groupes_copro.lister_groupes(self.master_app.config_data)
         if not groupes:
-            ctk.CTkLabel(self.groupes_cadre, font=ctk.CTkFont(size=11), text_color=T_DISCRET,
-                         text="👥 Vous travaillez souvent avec les mêmes collègues ? Cochez-les, "
+            ctk.CTkLabel(self.groupes_cadre, font=ctk.CTkFont(size=T_MINI), text_color=T_DISCRET,
+                         text="👥  Vous travaillez souvent avec les mêmes collègues ? Cochez-les, "
                               "puis « Enregistrer comme groupe » : ils se cocheront ensuite en "
-                              "un clic.", wraplength=480, justify="left").pack(anchor="w")
+                              "un clic.", wraplength=520, justify="left").pack(anchor="w")
             return
-        ctk.CTkLabel(self.groupes_cadre, text="Mes groupes (un clic coche tous les membres) :",
-                     font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w")
+        ctk.CTkLabel(self.groupes_cadre, text="Mes groupes  ·  un clic coche tous les membres",
+                     text_color=T_SECONDAIRE, font=ctk.CTkFont(size=T_MINI, weight="bold")
+                     ).pack(anchor="w")
         rangee = RangeeFluide(self.groupes_cadre)
-        rangee.pack(fill="x", pady=(2, 0))
+        rangee.pack(fill="x", pady=(4, 0))
         for nom, membres in groupes.items():
-            bloc = ctk.CTkFrame(rangee, fg_color="transparent")
-            ctk.CTkButton(bloc, text=f"👥 {nom} ({len(membres)})", height=26,
-                          fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
-                          font=ctk.CTkFont(size=12),
-                          command=lambda m=membres: self._cocher_groupe(m)).pack(side="left")
-            ctk.CTkButton(bloc, text="✖", width=24, height=26, fg_color="transparent",
-                          hover_color=C_NEUTRE_SURV, text_color=T_SECONDAIRE,
-                          command=lambda n=nom: self._supprimer_groupe(n)).pack(side="left")
+            # Pastille = bouton du groupe + ✖ sur le même fond arrondi.
+            bloc = ctk.CTkFrame(rangee, fg_color=S_PUCE, corner_radius=14)
+            ctk.CTkButton(bloc, text=f"👥 {nom} ({len(membres)})", height=28, corner_radius=14,
+                          fg_color="transparent", hover_color=C_CHAMP_SURV, text_color=T_CHAMP,
+                          font=ctk.CTkFont(size=T_PETIT),
+                          command=lambda m=membres: self._cocher_groupe(m)
+                          ).pack(side="left", padx=(2, 0), pady=2)
+            ctk.CTkButton(bloc, text="✖", width=26, height=26, corner_radius=13,
+                          fg_color="transparent", hover_color=C_CHAMP_SURV, text_color=T_SECONDAIRE,
+                          font=ctk.CTkFont(size=T_MINI),
+                          command=lambda n=nom: self._supprimer_groupe(n)
+                          ).pack(side="left", padx=(0, 3), pady=2)
             rangee.ajouter(bloc)
 
     def _cocher_groupe(self, membres: list[dict]):
         """Ajoute les membres du groupe à la sélection, sans rien décocher :
         on peut combiner deux groupes ou compléter à la main."""
         for m in membres:
-            self.selected.setdefault(m["url"], m["label"])
-        self._render()
+            if m["url"] not in self.selected:
+                self.selected[m["url"]] = m["label"]
+                self._peindre_ligne(m["url"])
         self._update_chosen()
 
     def _enregistrer_groupe(self):
@@ -5640,11 +5702,12 @@ class OwnerPicker(ctk.CTkToplevel):
     def _aide_collegue_absent(self):
         """Explique pourquoi un collègue manque et propose le message à lui envoyer."""
         site = self.master_app.config_data.get("url") or "https://videos.utoulouse.fr"
-        ctk.CTkLabel(self.listbox, text_color=T_SECONDAIRE, font=ctk.CTkFont(size=12),
-                     wraplength=430, justify="left",
-                     text="Un collègue n'apparaît qu'après s'être connecté une première fois à "
-                          f"{site}.\nDemandez-lui de s'y connecter avec son identifiant "
-                          "universitaire, puis cliquez sur 🔄.").pack(anchor="w", pady=(4, 6))
+        texte = ctk.CTkLabel(self.listbox, text_color=T_SECONDAIRE, font=ctk.CTkFont(size=T_PETIT),
+                             wraplength=470, justify="left",
+                             text="Un collègue n'apparaît qu'après s'être connecté une première "
+                                  f"fois à {site}.\nDemandez-lui de s'y connecter avec son "
+                                  "identifiant universitaire, puis cliquez sur 🔄.")
+        texte.pack(anchor="w", padx=8, pady=(4, 8))
 
         def copier():
             self.clipboard_clear()
@@ -5654,7 +5717,10 @@ class OwnerPicker(ctk.CTkToplevel):
         bouton = ctk.CTkButton(self.listbox, text="📋  Copier le message pour mon collègue",
                                fg_color=C_NEUTRE, hover_color=C_NEUTRE_SURV,
                                text_color=T_SUR_NEUTRE, command=copier)
-        bouton.pack(anchor="w")
+        bouton.pack(anchor="w", padx=8)
+        self._aide += [texte, bouton]
+
+    # — Chargement de l'annuaire —
 
     def _init_list(self):
         """Affiche la liste si les comptes sont déjà chargés, sinon déclenche un chargement."""
@@ -5689,41 +5755,108 @@ class OwnerPicker(ctk.CTkToplevel):
         threading.Thread(target=work, daemon=True).start()
 
     def _label(self, u: dict) -> str:
-        """Libellé lisible d'un compte."""
+        """Libellé enregistré d'un compte (sélection, groupes, appelants)."""
         return f"{u.get('username','?')} — {u.get('first_name','')} {u.get('last_name','')}".strip()
 
+    # — Lignes du tableau —
+
+    CASE_COCHEE, CASE_VIDE = "☑", "☐"
+
+    def _indexer(self, users: list[dict]):
+        """Prépare, une fois par chargement de l'annuaire, ce que le filtre
+        et l'affichage relisent : compte, nom, identifiant, texte cherché."""
+        self._lignes, self._ordre = {}, []
+        for u in users:
+            url = u.get("url", "")
+            if not url or url in self._lignes:
+                continue
+            nom = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
+            ident = u.get("username") or "?"
+            self._lignes[url] = {"compte": u, "nom": nom or ident, "ident": ident if nom else "",
+                                 "texte": f"{nom} {ident}".lower(), "zebre": "pair"}
+            self._ordre.append(url)
+        self._source = users
+
+    def _valeurs(self, url: str) -> tuple:
+        ligne = self._lignes[url]
+        if self.single:
+            return (ligne["nom"], ligne["ident"])
+        case = self.CASE_COCHEE if url in self.selected else self.CASE_VIDE
+        return (case, ligne["nom"], ligne["ident"])
+
+    def _peindre_ligne(self, url: str):
+        """Met UNE ligne à l'état coché ou non : case et teinte de fond."""
+        if self.single or url not in self._lignes or not self.arbre.exists(url):
+            return
+        etiquette = "multi" if url in self.selected else self._lignes[url]["zebre"]
+        self.arbre.item(url, values=self._valeurs(url), tags=(etiquette,))
+
+    def _clic_ligne(self, event):
+        """Toute la ligne est cliquable, pas seulement la case."""
+        url = self.arbre.identify_row(event.y)
+        if url in self._lignes:
+            self.arbre.focus(url)
+            self._toggle(self._lignes[url]["compte"])
+        return "break"            # pas de sélection native : la teinte suffit
+
+    def _touche_ligne(self, _event=None):
+        url = self.arbre.focus()
+        if url in self._lignes:
+            self._toggle(self._lignes[url]["compte"])
+        return "break"
+
+    def _filtrer_plus_tard(self):
+        """Regroupe les frappes : un seul filtrage par pause de saisie."""
+        if self._filtre_prevu is not None:
+            self.after_cancel(self._filtre_prevu)
+        self._filtre_prevu = self.after(self.DELAI_FILTRE_MS, self._render)
+
     def _render(self):
-        """Affiche la liste filtrée (cases à cocher)."""
-        flt = self.filter.get().strip().lower()
-        for w in self.listbox.winfo_children():
+        """Affiche les comptes qui correspondent à la recherche. Vider puis
+        remplir un Treeview prend quelques millisecondes, même par milliers."""
+        self._filtre_prevu = None
+        for w in self._aide:
             w.destroy()
+        self._aide = []
         users = self.master_app.all_users
         if not users:
-            ctk.CTkLabel(self.listbox, text="Liste non disponible.", text_color=T_SECONDAIRE).pack(pady=10)
+            self._cadre_arbre.pack_forget()
+            self._aide.append(ctk.CTkLabel(self.listbox, text="Liste non disponible.",
+                                           text_color=T_SECONDAIRE))
+            self._aide[-1].pack(pady=10)
             return
-        matches = [u for u in users if not flt or flt in self._label(u).lower()]
-        CAP = 300
-        for u in matches[:CAP]:
-            url = u.get("url", "")
-            sel = url in self.selected
-            if self.single:
-                prefix = "   "
-            else:
-                prefix = "☑  " if sel else "☐  "
-            ctk.CTkButton(self.listbox, text=prefix + self._label(u), anchor="w",
-                          fg_color=("gray75", "gray30") if (sel and not self.single) else "transparent",
-                          text_color=("gray10", "gray90"), hover_color=("gray75", "gray28"),
-                          height=28, font=ctk.CTkFont(size=12),
-                          command=lambda uu=u: self._toggle(uu)).pack(fill="x", pady=1)
-        self.count_lbl.configure(text=f"{len(matches)} affiché(s) sur {len(users)} — "
-                                      f"{len(self.selected)} sélectionné(s)", text_color=T_SECONDAIRE)
-        if len(matches) > CAP:
-            ctk.CTkLabel(self.listbox, text=f"… affinez le filtre ({len(matches) - CAP} de plus)",
-                         text_color=T_SECONDAIRE).pack(pady=4)
-        elif not matches:
-            ctk.CTkLabel(self.listbox, text="Aucun résultat.", text_color=T_SECONDAIRE).pack(pady=(8, 0))
-            if not self.single:
-                self._aide_collegue_absent()
+        if self._source is not users:
+            self._indexer(users)
+
+        flt = self.filter.get().strip().lower()
+        visibles = [url for url in self._ordre if not flt or flt in self._lignes[url]["texte"]]
+        self.arbre.delete(*self.arbre.get_children())
+        for i, url in enumerate(visibles):
+            self._lignes[url]["zebre"] = "pair" if i % 2 == 0 else "alt"
+            etiquette = "multi" if (url in self.selected and not self.single) \
+                else self._lignes[url]["zebre"]
+            self.arbre.insert("", "end", iid=url, values=self._valeurs(url), tags=(etiquette,))
+        self._maj_compteur(len(visibles), len(users))
+
+        if visibles:
+            if not self._cadre_arbre.winfo_manager():
+                self._cadre_arbre.pack(fill="both", expand=True, padx=4, pady=4)
+            self.arbre.yview_moveto(0)                    # filtre changé : retour en haut
+            return
+        # Aucun résultat : le tableau vide laisse la place à l'explication.
+        self._cadre_arbre.pack_forget()
+        self._aide.append(ctk.CTkLabel(self.listbox, text="Aucun résultat.",
+                                       font=ctk.CTkFont(size=T_CORPS, weight="bold")))
+        self._aide[-1].pack(anchor="w", padx=12, pady=(12, 0))
+        if not self.single:
+            self._aide_collegue_absent()
+
+    def _maj_compteur(self, nb_visibles: int, nb_total: int):
+        if nb_visibles == nb_total:
+            texte = f"{nb_total} compte(s)"
+        else:
+            texte = f"{nb_visibles} sur {nb_total} compte(s)"
+        self.count_lbl.configure(text=texte, text_color=T_SECONDAIRE)
 
     def _toggle(self, u: dict):
         """Coche/décoche un compte (ou valide directement en mode sélection unique)."""
@@ -5739,16 +5872,60 @@ class OwnerPicker(ctk.CTkToplevel):
             del self.selected[url]
         else:
             self.selected[url] = self._label(u)
-        self._render()
+        self._peindre_ligne(url)
         self._update_chosen()
 
+    def _retirer(self, url: str):
+        """✖ d'une pastille de sélection : décoche ce compte."""
+        self.selected.pop(url, None)
+        self._peindre_ligne(url)
+        self._update_chosen()
+
+    @staticmethod
+    def _nom_court(libelle: str) -> str:
+        """« jdupont — Jean Dupont » → « Jean Dupont » pour les pastilles."""
+        nom = libelle.split(" — ", 1)[-1].strip()
+        return nom or libelle
+
     def _update_chosen(self):
-        """Met à jour le libellé récapitulant la sélection courante."""
-        if self.selected:
-            self.chosen_lbl.configure(text="Sélection : " + ", ".join(self.selected.values()),
-                                      text_color=T_SUCCES)
-        else:
-            self.chosen_lbl.configure(text="Sélection : aucun", text_color=T_SECONDAIRE)
+        """Résume la sélection en pastilles retirables et met le compte sur Valider."""
+        if self.single:
+            return
+        n = len(self.selected)
+        self.chosen_lbl.configure(
+            text=f"Sélection  ·  {n} collègue(s)" if n else "Sélection  ·  aucun collègue coché",
+            text_color=T_SUCCES if n else T_SECONDAIRE)
+        if hasattr(self, "valider_btn"):
+            self.valider_btn.configure(text=f"Valider ({n})" if n else "Valider")
+        # Mise à jour INCRÉMENTALE : on ne crée que la pastille ajoutée et on ne
+        # détruit que celle retirée ; tout reconstruire coûtait 200 ms par clic.
+        voulues = list(self.selected)[:self.PUCES_MAX]
+        for url in [u for u in self._puces if u not in voulues]:
+            self._puces.pop(url).destroy()
+        for url in voulues:
+            if url not in self._puces:
+                self._puces[url] = self._creer_puce(url, self.selected[url])
+        elements = [self._puces[u] for u in voulues]
+        if n > self.PUCES_MAX:
+            if self._reste is None:
+                self._reste = ctk.CTkLabel(self.puces, text_color=T_SECONDAIRE,
+                                           font=ctk.CTkFont(size=T_PETIT))
+            self._reste.configure(text=f"+ {n - self.PUCES_MAX} autre(s)")
+            elements.append(self._reste)
+        elif self._reste is not None:
+            self._reste.pack_forget()
+        self.puces.elements = elements
+        self.puces.reorganiser_plus_tard()
+
+    def _creer_puce(self, url: str, libelle: str) -> ctk.CTkButton:
+        """Pastille d'un compte sélectionné ; un clic le décoche. Un seul
+        bouton plutôt que cadre + libellé + ✖ : trois fois moins de widgets à
+        créer, donc un clic qui reste instantané."""
+        return ctk.CTkButton(self.puces, text=f"{self._nom_court(libelle)}   ✖", height=26,
+                             width=0, corner_radius=13, fg_color=C_MULTI,
+                             hover_color=S_SELECTION, text_color=T_CHAMP,
+                             font=ctk.CTkFont(size=T_PETIT),
+                             command=lambda: self._retirer(url))
 
     def _validate(self):
         """Renvoie la sélection à l'appelant (on_done) puis ferme la fenêtre."""

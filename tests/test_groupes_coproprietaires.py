@@ -134,6 +134,50 @@ class TestFenetre:
         finally:
             fen.destroy()
 
+    def test_cocher_ne_repeint_que_la_ligne(self, conf_isolee):
+        """Reconstruire toutes les lignes à chaque clic faisait clignoter la fenêtre."""
+        import app as module_app
+        app = conf_isolee
+        app.all_users = [{"username": "anne", "url": ANNE}, {"username": "paul", "url": PAUL}]
+        fen = module_app.OwnerPicker(app, on_done=lambda *a: None)
+        try:
+            fen._render()
+            fen._toggle(app.all_users[0])
+            assert ANNE in fen.selected
+            assert fen.arbre.item(ANNE, "values")[0] == fen.CASE_COCHEE
+            assert fen.arbre.item(ANNE, "tags") == ("multi",)
+            assert fen.arbre.item(PAUL, "tags") == ("alt",)     # zébrure intacte
+            fen.filter.insert(0, "paul")
+            fen._render()
+            assert fen.arbre.get_children() == (PAUL,)
+            assert fen.valider_btn.cget("text") == "Valider (1)"
+            fen._retirer(ANNE)                                   # ✖ de la pastille
+            assert fen.selected == {}
+        finally:
+            fen.destroy()
+
+    def test_grand_annuaire_reste_rapide(self, conf_isolee):
+        """L'annuaire grossit avec chaque enseignant connecté : 3000 comptes
+        doivent s'afficher et se filtrer sans attente perceptible."""
+        import time
+
+        import app as module_app
+        app = conf_isolee
+        app.all_users = [{"username": f"u{i}", "first_name": "P", "last_name": f"N{i}",
+                          "url": f"{B}/users/{i}/"} for i in range(3000)]
+        fen = module_app.OwnerPicker(app, on_done=lambda *a: None)
+        try:
+            debut = time.perf_counter()
+            fen._render()
+            fen._toggle(app.all_users[5])
+            fen.filter.insert(0, "n12")
+            fen._render()
+            fen.update()
+            assert time.perf_counter() - debut < 1.0
+            assert len(fen.arbre.get_children()) == 111         # n12, n120…n129, n1200…
+        finally:
+            fen.destroy()
+
     def test_aucun_resultat_explique_et_copie_le_message(self, conf_isolee):
         import app as module_app
         app = conf_isolee

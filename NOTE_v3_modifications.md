@@ -304,5 +304,11 @@ sur le site ; aucun des quatre ne s'y était jamais connecté.
   gardés, jamais de doublon, jamais le propriétaire lui-même ; aucune requête
   pour une vidéo qui a déjà tout le monde.
 - Logique pure dans `groupes_coproprietaires.py`.
+- Fenêtre refondue après essai (clignotement de toute la liste à chaque
+  clic) : la liste est le tableau natif de « Mes vidéos » (`Pod.Treeview`),
+  colonnes Nom / Identifiant, case ☑ et teinte `multi` sur la seule ligne
+  cochée. Mesures sur 256 comptes : ouverture 3,9 s → 5 ms, filtrage
+  4,6 s → 7 ms ; 3000 comptes testés sous la seconde. Sélection en pastilles
+  retirables, « Valider (n) », groupes en pastilles, Espace/Entrée cochent.
 
-Tests : `tests/test_groupes_coproprietaires.py` (18 tests).
+Tests : `tests/test_groupes_coproprietaires.py` (20 tests).
