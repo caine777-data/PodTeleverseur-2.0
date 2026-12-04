@@ -786,5 +786,5 @@ class TestBarreEnMasseRetiree:
         import inspect
 
         import app as module_app
-        source = inspect.getsource(module_app.App._myvids_render_lot)
-        assert 'f"Appliquer le type à {len(vids)} vidéos"' in source
+        source = inspect.getsource(module_app.App._myvids_remplir_lot)
+        assert 'f"Appliquer le type à {n} vidéos"' in source

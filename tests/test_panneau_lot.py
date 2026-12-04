@@ -59,9 +59,9 @@ class TestPresentation:
     def test_en_tete_et_liste_des_videos_concernees(self, lot):
         textes = _textes(lot.myvids_detail)
         assert "☑  3 vidéos sélectionnées" in textes
-        for t in ("• Titre 0", "• Titre 1", "• Titre 2"):
-            assert t in textes
-        assert "• Titre 3" not in textes
+        # Aperçu en une seule étiquette multiligne depuis 3.8.0 (rapidité).
+        assert "• Titre 0\n• Titre 1\n• Titre 2" in textes
+        assert not any("• Titre 3" in t for t in textes)
 
     def test_boutons_dans_l_ordre_de_podadmin(self, lot):
         attendus = ["📝  Mettre en brouillon", "🌐  Rendre public", "🔒  Rendre restreint",

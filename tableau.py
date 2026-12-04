@@ -82,6 +82,28 @@ def enregistrer_tableau(arbre) -> None:
     styler_tableaux(arbre)
 
 
+def colonne_elastique(arbre, colonne: str, mini: int = 120) -> None:
+    """Fait absorber à `colonne` toute variation de largeur du tableau.
+
+    `stretch=True` ne suffit pas : un Treeview qui n'a jamais été plus large
+    que la somme de ses colonnes ne rétrécit pas la colonne extensible, il
+    rogne celles de droite (Rôle, date, encodage disparaissaient en petite
+    fenêtre). On recalcule donc la largeur de la colonne à chaque
+    redimensionnement ; les autres colonnes gardent la leur.
+    """
+
+    def _ajuster(_evenement=None):
+        largeur = arbre.winfo_width()
+        if largeur <= 1:  # pas encore affiché
+            return
+        autres = sum(arbre.column(c, "width") for c in arbre["columns"] if c != colonne)
+        cible = max(mini, largeur - autres - 4)   # 4 px : bordure du tableau
+        if cible != arbre.column(colonne, "width"):
+            arbre.column(colonne, width=cible)
+
+    arbre.bind("<Configure>", _ajuster, add="+")
+
+
 # --- Filtres en pastilles ---
 #
 # Remplacent les menus déroulants : chaque menu s'élargissait pour afficher

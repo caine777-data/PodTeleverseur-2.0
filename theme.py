@@ -20,6 +20,7 @@ teintes illisibles.
 Fonctions fournies :
     message_utilisateur(e)      traduit une exception en phrase actionnable
     etat_vide(parent, …)        panneau vide qui explique au lieu de constater
+    replier_a_la_largeur(lbl)   retour à la ligne calé sur la largeur affichée
     contraste(a, b)             rapport WCAG entre deux teintes
     verifier_palette()          contrôle l'ensemble de la palette
 """
@@ -204,11 +205,40 @@ def etat_vide(parent, icone: str, titre: str, aide: str = "") -> None:
     ctk.CTkLabel(parent, text=titre, font=ctk.CTkFont(size=T_CORPS),
                  text_color=T_SECONDAIRE, justify="center").pack()
     if aide:
-        # 280 et non 360 : ces panneaux font environ 400 px de large, et un
-        # repli trop tardif rejetait le dernier mot seul sur sa ligne.
-        ctk.CTkLabel(parent, text=aide, font=ctk.CTkFont(size=T_MINI),
-                     text_color=T_DISCRET, justify="center",
-                     wraplength=280).pack(padx=12, pady=(4, 28))
+        # Le repli suit la largeur réelle du panneau (repris de PodAdmin
+        # 1.17.1) : une valeur fixe coupait la phrase en petite fenêtre.
+        etiquette = ctk.CTkLabel(parent, text=aide, font=ctk.CTkFont(size=T_MINI),
+                                 text_color=T_DISCRET, justify="center", wraplength=280)
+        etiquette.pack(fill="x", padx=12, pady=(4, 28))
+        replier_a_la_largeur(etiquette)
+
+
+def replier_a_la_largeur(etiquette, marge: int = 6) -> None:
+    """Fait suivre au retour à la ligne d'une étiquette sa largeur affichée.
+
+    `wraplength` est une valeur fixe : dans un panneau plus étroit que prévu
+    (petite fenêtre, portable), le texte dépassait et se trouvait coupé net.
+    L'étiquette doit être placée avec `fill="x"` : sa largeur vient alors du
+    panneau et non du texte, si bien que changer le repli ne la fait pas
+    rétrécir à son tour (pas de boucle de mise en page).
+
+    La largeur est lue sur le widget lui-même plutôt que dans l'événement :
+    CTkLabel relaie <Configure> depuis deux sous-widgets de tailles
+    différentes, et les deux valeurs se contrediraient. Repris de PodAdmin 1.17.1.
+    """
+
+    def _ajuster(_evenement=None):
+        largeur = etiquette.winfo_width()
+        if largeur <= 1:  # pas encore affichée
+            return
+        # wraplength s'exprime en unités CustomTkinter, avant mise à l'échelle.
+        echelle = ctk.ScalingTracker.get_widget_scaling(etiquette)
+        cible = max(80, int((largeur - marge) / echelle))
+        # Tolérance de quelques pixels : pas de reconfiguration pour un écart invisible.
+        if abs(cible - etiquette.cget("wraplength")) > 2:
+            etiquette.configure(wraplength=cible)
+
+    etiquette.bind("<Configure>", _ajuster, add="+")
 
 
 

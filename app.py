@@ -49,8 +49,9 @@ import groupes_coproprietaires as groupes_copro   # groupes de co-propriétaires
 # couleurs et trois fonctions, tous en MAJUSCULES ou nommés sans ambiguïté.
 from theme import *                                    # noqa: F401,F403
 from theme import message_utilisateur, etat_vide, verifier_palette  # noqa: F401
-from tableau import (PastilleFiltre, RangeeFluide, T_LIEN, enregistrer_tableau,
-                     styler_tableaux)
+from theme import replier_a_la_largeur
+from tableau import (PastilleFiltre, RangeeFluide, T_LIEN, colonne_elastique,
+                     enregistrer_tableau, styler_tableaux)
 from pod_api import PodAPI, PodAPIError, EnvoiAnnule, SUBTITLE_LANGS, SUBTITLE_KINDS
 # Moteur de téléversement par morceaux via session web (gros fichiers > seuil).
 from pod_chunked import PodChunkedSession, PodChunkedError
@@ -59,6 +60,14 @@ from pod_chunked import EnvoiAnnule as EnvoiAnnuleMorceaux
 # Arrêts demandés par l'utilisateur (bouton 🛑 du Téléversement). Chacun des
 # deux modules d'envoi a sa classe, pour rester indépendant de l'autre.
 ANNULATIONS = (EnvoiAnnule, EnvoiAnnuleMorceaux)
+
+# Largeur plancher du panneau de détail de « Mes vidéos » : en dessous,
+# boutons et libellés étaient coupés en petite fenêtre. Le tableau cède alors
+# par sa colonne Titre (repris de PodAdmin 1.17.1).
+LARGEUR_MIN_DETAIL = 320
+
+# Titres listés dans l'aperçu d'un lot ; au-delà, une ligne « … et n autre(s) ».
+APERCU_LOT_MAX = 60
 
 # Pillow (fourni avec customtkinter) — pour afficher le logo
 try:
@@ -1674,8 +1683,9 @@ class App(_AppBase):
         # vidéos. Mis à jour automatiquement à chaque changement de compte.
         self.myvids_owner_lbl = ctk.CTkLabel(
             frame, text="", text_color=T_SECONDAIRE, font=ctk.CTkFont(size=12),
-            justify="left", wraplength=860)
-        self.myvids_owner_lbl.pack(anchor="w", pady=(0, 8))
+            justify="left", anchor="w", wraplength=860)
+        self.myvids_owner_lbl.pack(fill="x", pady=(0, 8))
+        replier_a_la_largeur(self.myvids_owner_lbl)
 
         # — Ligne : rafraîchir + statut de chargement —
         top = ctk.CTkFrame(frame, fg_color="transparent")
@@ -1733,7 +1743,7 @@ class App(_AppBase):
         body = ctk.CTkFrame(frame, fg_color="transparent")
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=2)
-        body.columnconfigure(1, weight=3)
+        body.columnconfigure(1, weight=3, minsize=LARGEUR_MIN_DETAIL)
         body.rowconfigure(1, weight=1)
 
         compteur = ctk.CTkFrame(body, fg_color="transparent")
@@ -1767,6 +1777,8 @@ class App(_AppBase):
                                      command=lambda c=col: self._myvids_trier_par(c))
             self.myvids_tree.column(col, width=largeur, minwidth=30, anchor=ancre,
                                     stretch=(col == "titre"))
+        # En petite fenêtre, c'est le Titre qui cède, pas les colonnes de droite.
+        colonne_elastique(self.myvids_tree, "titre")
         barre = ctk.CTkScrollbar(self._myvids_cadre_arbre, command=self.myvids_tree.yview)
         self.myvids_tree.configure(yscrollcommand=barre.set)
         barre.pack(side="right", fill="y")
@@ -2474,6 +2486,28 @@ class App(_AppBase):
         arbre = self.myvids_tree
         for rang, slug in enumerate(arbre.get_children()):
             arbre.item(slug, tags=(self._myvids_teinte(slug, rang),))
+        self._myvids_teintes_posees = self._myvids_etat_teintes()
+
+    def _myvids_etat_teintes(self) -> tuple:
+        """Ce qui décide de la teinte des lignes : le lot et la vidéo ouverte."""
+        return (frozenset(self.myvids_multi), (self.myvids_selected or {}).get("slug"))
+
+    def _myvids_repeindre_selection(self):
+        """Repeint seulement les lignes dont la teinte a pu changer depuis le
+        dernier passage : celles qui entrent ou sortent du lot, l'ancienne et
+        la nouvelle vidéo ouverte (repris de PodAdmin 1.18.1, où repeindre
+        toutes les lignes à chaque Ctrl+clic était la moitié de la lenteur).
+        Sans état connu, on repeint tout."""
+        avant = getattr(self, "_myvids_teintes_posees", None)
+        if avant is None:
+            self._myvids_teinter_lignes()
+            return
+        apres = self._myvids_etat_teintes()
+        arbre = self.myvids_tree
+        for slug in (avant[0] ^ apres[0]) | {avant[1], apres[1]}:
+            if slug and arbre.exists(slug):
+                arbre.item(slug, tags=(self._myvids_teinte(slug, arbre.index(slug)),))
+        self._myvids_teintes_posees = apres
 
     def _myvids_pastilles_actives(self) -> list:
         return [p for p in self.myvids_pastilles.elements if p.est_active()]
@@ -2637,7 +2671,7 @@ class App(_AppBase):
             self.myvids_selected = next(
                 (x for x in self.myvids_videos if x.get("slug") == slug), None)
             self.myvids_multi = []
-        self._myvids_teinter_lignes()
+        self._myvids_repeindre_selection()
         self._myvids_render_detail()
 
     def _myvids_lot(self) -> list:
@@ -2650,30 +2684,65 @@ class App(_AppBase):
         Même présentation que le panneau de lot de PodAdmin (onglet Vidéos),
         moins deux blocs absents du Téléverseur : « Restreindre au groupe… »
         (pas de groupes d'accès ici) et la « Zone sensible » (pas de
-        suppression, voir `_myvids_render_detail`)."""
+        suppression, voir `_myvids_render_detail`).
+
+        CONSTRUIT UNE FOIS, PUIS SEULEMENT REMPLI (repris de PodAdmin 1.18.1) :
+        il était détruit et recréé à chaque Ctrl+clic, avec une étiquette par
+        titre dans l'aperçu. D'un clic à l'autre, seuls le nombre, l'aperçu et
+        les libellés qui citent le nombre changent."""
+        if not self._myvids_lot_pret():
+            self._myvids_vider_detail()
+            self._myvids_construire_lot()
+        self._myvids_remplir_lot()
+
+    def _myvids_lot_pret(self) -> bool:
+        """Vrai si le panneau de lot est affiché et à jour de la liste des types."""
+        w = getattr(self, "_myvids_lot_w", None)
+        try:
+            return bool(w) and w["titre"].winfo_exists() and \
+                w["cle_types"] == tuple(getattr(self, "type_map", {}) or {})
+        except Exception:      # widget détruit entre-temps
+            return False
+
+    def _myvids_remplir_lot(self):
+        """Met à jour les textes du panneau de lot selon la sélection courante."""
+        w = self._myvids_lot_w
         vids = self._myvids_lot()
         n = len(vids)
+        w["titre"].configure(text=f"☑  {n} vidéos sélectionnées")
+        lignes = [f"• {(v.get('title') or '(sans titre)')[:46]}" for v in vids[:APERCU_LOT_MAX]]
+        if n > APERCU_LOT_MAX:
+            lignes.append(f"… et {n - APERCU_LOT_MAX} autre(s)")
+        w["apercu"].configure(text="\n".join(lignes))
+        w["btn_type"].configure(text=f"Appliquer le type à {n} vidéos")
+        if not self._myvids_lot_actif:
+            # Fin de lot : le bouton quitte « Arrêt en cours… » et redevient inerte.
+            self.myvids_stop_btn.configure(state="disabled", text="🛑  Interrompre le traitement")
+
+    def _myvids_construire_lot(self):
+        """Crée les widgets du panneau de lot (textes posés par _myvids_remplir_lot)."""
+        w = self._myvids_lot_w = {"cle_types": tuple(getattr(self, "type_map", {}) or {})}
         d = self.myvids_detail
 
-        ctk.CTkLabel(d, text=f"☑  {n} vidéos sélectionnées",
-                     font=ctk.CTkFont(size=16, weight="bold")).pack(
-            anchor="w", padx=6, pady=(6, 2))
-        ctk.CTkLabel(d, text="Ctrl+clic pour ajouter ou retirer une vidéo, "
-                             "Maj+clic pour une plage.",
-                     font=ctk.CTkFont(size=11), text_color=T_DISCRET,
-                     wraplength=420, justify="left").pack(anchor="w", padx=6)
+        w["titre"] = ctk.CTkLabel(d, text="", font=ctk.CTkFont(size=16, weight="bold"))
+        w["titre"].pack(anchor="w", padx=6, pady=(6, 2))
+        consigne = ctk.CTkLabel(d, text="Ctrl+clic pour ajouter ou retirer une vidéo, "
+                                        "Maj+clic pour une plage.",
+                                font=ctk.CTkFont(size=11), text_color=T_DISCRET,
+                                wraplength=420, justify="left", anchor="w")
+        consigne.pack(fill="x", padx=6)
+        replier_a_la_largeur(consigne)
 
-        # Aperçu des titres retenus, pour ne pas agir à l'aveugle.
+        # Aperçu des titres retenus, pour ne pas agir à l'aveugle. Une seule
+        # étiquette multiligne plutôt qu'une par titre : soixante étiquettes
+        # à recréer à chaque clic coûtaient l'essentiel du temps.
         apercu = ctk.CTkScrollableFrame(d, height=110, label_text="Vidéos concernées",
                                         fg_color=S_CARTE, label_anchor="w",
                                         label_font=ctk.CTkFont(size=12, weight="bold"))
         apercu.pack(fill="x", padx=4, pady=8)
-        for v in vids[:60]:
-            ctk.CTkLabel(apercu, text=f"• {(v.get('title') or '(sans titre)')[:46]}",
-                         font=ctk.CTkFont(size=11), anchor="w").pack(anchor="w")
-        if n > 60:
-            ctk.CTkLabel(apercu, text=f"… et {n - 60} autre(s)", font=ctk.CTkFont(size=11),
-                         text_color=T_SECONDAIRE).pack(anchor="w")
+        w["apercu"] = ctk.CTkLabel(apercu, text="", font=ctk.CTkFont(size=11),
+                                   anchor="w", justify="left")
+        w["apercu"].pack(anchor="w")
 
         ctk.CTkLabel(d, text="Appliquer à toute la sélection",
                      font=ctk.CTkFont(size=12, weight="bold")).pack(
@@ -2700,10 +2769,10 @@ class App(_AppBase):
         types = sorted(getattr(self, "type_map", {}) or {}, key=str.lower) or ["(aucun type)"]
         menu_type = ctk.CTkOptionMenu(ligne, width=170, values=types, **STYLE_CHAMP)
         menu_type.pack(side="left")
-        ctk.CTkButton(ligne, text=f"Appliquer le type à {len(vids)} vidéos", fg_color=C_NEUTRE,
-                      hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
-                      command=lambda: self._myvids_lot_type(menu_type.get())
-                      ).pack(side="left", padx=(6, 0))
+        w["btn_type"] = ctk.CTkButton(ligne, text="", fg_color=C_NEUTRE,
+                                      hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
+                                      command=lambda: self._myvids_lot_type(menu_type.get()))
+        w["btn_type"].pack(side="left", padx=(6, 0))
         ctk.CTkButton(d, text="🏷️  Disciplines…", anchor="w", fg_color=C_NEUTRE,
                       hover_color=C_NEUTRE_SURV, text_color=T_SUR_NEUTRE,
                       command=self._myvids_lot_disciplines).pack(anchor="w", padx=6, pady=(6, 0))
@@ -2718,14 +2787,15 @@ class App(_AppBase):
                                        font=ctk.CTkFont(size=11), wraplength=420,
                                        justify="left", anchor="w")
         self.myvids_msg.pack(fill="x", padx=6, pady=(6, 2))
+        replier_a_la_largeur(self.myvids_msg)
 
         # Interruption d'un lot en cours. Désactivé au repos : un bouton
         # toujours cliquable laisserait croire qu'il fait quelque chose.
-        actif = self._myvids_lot_actif
         self.myvids_stop_btn = ctk.CTkButton(
             d, text="🛑  Interrompre le traitement", fg_color=C_ALERTE,
             hover_color=C_ALERTE_SURV, text_color="white",
-            state="normal" if actif else "disabled", command=self._myvids_lot_interrompre)
+            state="normal" if self._myvids_lot_actif else "disabled",
+            command=self._myvids_lot_interrompre)
         self.myvids_stop_btn.pack(fill="x", padx=6, pady=(0, 2))
 
         # Pas de « Zone sensible » : aucune suppression en lot.
@@ -2959,7 +3029,7 @@ class App(_AppBase):
         self.myvids_multi = []
         self._myvids_ancre = v.get("slug")
         self.myvids_selected = v
-        self._myvids_teinter_lignes()   # surbrillance, sans reconstruire la liste
+        self._myvids_repeindre_selection()   # surbrillance, sans reconstruire la liste
         self._myvids_render_detail()
 
     # ── Panneau de détail / actions ────────────────────────────────────────
@@ -2975,8 +3045,7 @@ class App(_AppBase):
         affichage, ou après l'invite et le panneau de lot, qui vident le cadre.
         """
         if len(self.myvids_multi) >= 2:
-            self._myvids_vider_detail()
-            self._myvids_render_lot()
+            self._myvids_render_lot()    # vide le cadre lui-même s'il faut construire
             return
         v = self.myvids_selected
         if not v:
@@ -2995,6 +3064,7 @@ class App(_AppBase):
         for w in self.myvids_detail.winfo_children():
             w.destroy()
         self._myvids_detail_w = None
+        self._myvids_lot_w = None
 
     def _myvids_detail_pret(self) -> bool:
         """Le panneau de détail construit est-il encore affiché ?"""
@@ -3036,8 +3106,9 @@ class App(_AppBase):
 
         # — Informations —
         d["titre"] = ctk.CTkLabel(panneau, text="", font=ctk.CTkFont(size=15, weight="bold"),
-                                  wraplength=420, justify="left")
-        d["titre"].pack(anchor="w", padx=4, pady=(4, 0))
+                                  wraplength=420, justify="left", anchor="w")
+        d["titre"].pack(fill="x", padx=4, pady=(4, 0))
+        replier_a_la_largeur(d["titre"])
         d["info"] = ctk.CTkLabel(panneau, text="", justify="left", anchor="w",
                                  text_color=T_SECONDAIRE, font=ctk.CTkFont(size=12))
         d["info"].pack(anchor="w", padx=4, pady=(2, 4))
@@ -3097,7 +3168,8 @@ class App(_AppBase):
         d["disciplines"] = ctk.CTkLabel(panneau, text="", text_color=T_SECONDAIRE,
                                         font=ctk.CTkFont(size=11), anchor="w",
                                         justify="left", wraplength=360)
-        d["disciplines"].pack(anchor="w", padx=4, pady=(4, 0))
+        d["disciplines"].pack(fill="x", padx=4, pady=(4, 0))
+        replier_a_la_largeur(d["disciplines"])
 
         def _apply_type(choice):
             """Applique le type choisi à la vidéo affichée."""
@@ -3139,11 +3211,14 @@ class App(_AppBase):
         ctk.CTkLabel(panneau, text="Fichier source", anchor="w",
                      font=ctk.CTkFont(size=12, weight="bold")).pack(
             anchor="w", padx=4, pady=(14, 2))
-        ctk.CTkLabel(panneau,
-                     text="Remplace le fichier vidéo par un nouveau puis relance l'encodage. "
-                          "La vidéo garde son titre, ses chaînes, ses droits… seul le média change.",
-                     text_color=T_SECONDAIRE, font=ctk.CTkFont(size=11),
-                     justify="left", wraplength=360).pack(anchor="w", padx=4)
+        aide_remplacer = ctk.CTkLabel(
+            panneau,
+            text="Remplace le fichier vidéo par un nouveau puis relance l'encodage. "
+                 "La vidéo garde son titre, ses chaînes, ses droits… seul le média change.",
+            text_color=T_SECONDAIRE, font=ctk.CTkFont(size=11),
+            justify="left", anchor="w", wraplength=360)
+        aide_remplacer.pack(fill="x", padx=4)
+        replier_a_la_largeur(aide_remplacer)
         ctk.CTkButton(panneau, text="🎬  Remplacer & ré-encoder", width=230,
                       fg_color=C_ALERTE, hover_color=C_ALERTE_SURV,
                       command=lambda: self._myvids_replace_source(courante())
@@ -3158,8 +3233,9 @@ class App(_AppBase):
         # Zone de message du panneau
         self.myvids_msg = ctk.CTkLabel(panneau, text="", text_color=T_SECONDAIRE,
                                        font=ctk.CTkFont(size=11), wraplength=420,
-                                       justify="left")
-        self.myvids_msg.pack(anchor="w", padx=4, pady=(4, 8))
+                                       justify="left", anchor="w")
+        self.myvids_msg.pack(fill="x", padx=4, pady=(4, 8))
+        replier_a_la_largeur(self.myvids_msg)
 
     def _myvids_remplir_detail(self, v):
         """Met le panneau construit aux valeurs de la vidéo `v`, sans créer ni

@@ -312,3 +312,18 @@ sur le site ; aucun des quatre ne s'y était jamais connecté.
   retirables, « Valider (n) », groupes en pastilles, Espace/Entrée cochent.
 
 Tests : `tests/test_groupes_coproprietaires.py` (20 tests).
+
+### Repris de PodAdmin 1.17.1 et 1.18.1 (même version 3.8.0)
+
+- Sélection multiple de « Mes vidéos » : panneau de lot construit une fois
+  puis seulement rempli (aperçu des titres en une étiquette), et seules les
+  lignes dont la teinte change sont repeintes. 2000 vidéos, 50 Ctrl+clics :
+  29,9 s → 1,7 s.
+- Petite fenêtre (1000 × 660) : panneau de détail à 320 px au moins
+  (`LARGEUR_MIN_DETAIL`), textes repliés à la largeur affichée
+  (`theme.replier_a_la_largeur`, aussi dans `etat_vide`), et c'est la colonne
+  Titre qui rétrécit (`tableau.colonne_elastique`) au lieu des colonnes Rôle,
+  date et encodage qui disparaissaient.
+
+Tests : `tests/test_rapidite_lot.py` (9 tests) ; `test_panneau_lot.py` et
+`test_apparence.py` adaptés à l'aperçu en une étiquette.
