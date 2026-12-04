@@ -96,6 +96,7 @@ python -m PyInstaller --onefile --windowed --name PodTeleverseur ^
 | `pod_chunked.py`         | Téléversement / remplacement **par morceaux** (session web) |
 | `tableau.py`             | Tableau natif stylé, filtres en pastilles (repris de PodAdmin) |
 | `cache_mes_videos.py`    | Dernière liste « Mes vidéos » gardée sur le poste (affichage immédiat) |
+| `groupes_coproprietaires.py` | Groupes de co-propriétaires enregistrés sur le poste, ajout en lot (logique pure) |
 | `config.py`              | Configuration + stockage sécurisé du jeton (keyring OS)     |
 | `verifier_mes_videos.py` | Sonde de diagnostic (filtre propriétaire côté serveur)      |
 | `assets/`                | Logo Université de Toulouse + icônes                        |
@@ -175,6 +176,16 @@ l'absence de superposition de widgets. ⚠️ Pour ce dernier point, **ne pas
 filtrer sur `winfo_class()`** : il renvoie « Frame » pour tous les widgets
 CustomTkinter, `CTkOptionMenu` compris — un filtre sur cette base ne compare
 plus rien et laisse passer le défaut qu'il devait détecter.
+
+⚠️ **Lancer les fichiers de tests un par un** sur un poste en Python 3.14 :
+la suite complète en un seul processus plante (« access violation » à la
+création d'une deuxième fenêtre CTk, constaté le 04/12/2026, même sur main).
+
+```powershell
+Get-ChildItem tests\test_*.py | % { python -m pytest $_.FullName -q }
+```
+
+Échecs connus et antérieurs : 2 tests de `test_mise_a_jour.py`.
 
 
 ---
@@ -305,3 +316,26 @@ Classement) et « 🗂 Chaînes et thèmes… » dans Relations. Les sélecteurs
 La barre « Modifier en masse » a été retirée en 3.4.1 (comme dans PodAdmin) :
 le type d'un lot passe par le panneau de sélection, bouton « Appliquer le type
 à N vidéos » puis confirmation.
+
+**Rapidité (3.8.0, repris de PodAdmin 1.18.1).** Le panneau de lot est
+construit une fois (`_myvids_construire_lot`) puis seulement rempli
+(`_myvids_remplir_lot`) ; `_myvids_repeindre_selection` ne repeint que les
+lignes dont la teinte change. 2000 vidéos, 50 Ctrl+clics : 29,9 s → 1,7 s.
+⚠️ Ne jamais revenir à un widget par ligne ni à une reconstruction par clic.
+
+**Petite fenêtre (3.8.0, repris de PodAdmin 1.17.1).** Panneau de détail à
+`LARGEUR_MIN_DETAIL` (320 px) au moins, textes en `fill="x"` +
+`theme.replier_a_la_largeur`, colonne Titre recalculée par
+`tableau.colonne_elastique` : `stretch=True` seul rognait les colonnes de
+droite d'un Treeview jamais élargi.
+
+## État (04/12/2026)
+
+- **3.8.0 publiée** depuis main (c8e3934, run 47269304191) sur
+  `podteleverseur-releases` : groupes de co-propriétaires, sélecteur en
+  tableau natif, sélection multiple rapide, petite fenêtre lisible.
+- Publication : Actions → « Build installers » → Run workflow sur main,
+  `version` = OUI (numéro lu dans `__version__.py`, `version.txt` à aligner).
+- Pistes non faites : proposer de fermer l'appli après ouverture de la page de
+  mise à jour (PodAdmin 1.18.0) ; démarrage sans WMI (`demarrage_rapide.py` de
+  PodAdmin) seulement si le build passe en Python 3.12 ou plus.
